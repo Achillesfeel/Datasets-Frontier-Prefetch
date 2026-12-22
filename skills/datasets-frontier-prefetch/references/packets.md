@@ -103,6 +103,7 @@ python -I -B scripts/packet.py --list-file "WORK/briefs.jsonl" --jsonl
 - It never follows links or junctions below the chosen folder.
 - `text_files` leaves out empty files, notebooks, lock files, names without an extension and unknown types.
 - `shown` counts files with any content shown, not files shown whole. Check each heading.
+- Before calling anything missing, count what the packet reached against what exists, starting with its last line. A sweep that stopped short has not looked everywhere.
 - The packet prints the folder path as you typed it. Use a relative path to keep local locations out.
 - Folders with the same name gain their parent's name. Use separate output folders if the parents also match, or one packet replaces the other.
 
@@ -113,6 +114,7 @@ python -I -B scripts/packet.py --list-file "WORK/briefs.jsonl" --jsonl
 - Both scripts replace invalid UTF-8 in source. Code packets add a `warning` for named files and briefs, but not for tests. Folder packets give no warning.
 - An undecodable list file stops the run.
 - Both scripts cut lines after 240 characters, state how many are missing and mark the heading.
+- A folder packet counts these files in `clipped_files`. If a decision depends on a clipped line, read that line from the source first.
 
 ## Results and failures
 

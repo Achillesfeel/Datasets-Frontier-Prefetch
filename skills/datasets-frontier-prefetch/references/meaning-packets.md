@@ -25,7 +25,7 @@ python -I -B scripts/meaning_packet.py --keywords-only --root PROJECT --report R
 - Open the file named in `out` and confirm that it shows relevant code. A weak match can still return `ok`.
 - Find the larger packet in `PACKETS-trial/wide`.
 
-Broaden to a folder of reports once that packet looks right.
+Broaden to a folder of reports once that packet looks right. The project is indexed once for all the reports in a run, so pass related reports together.
 
 ~~~bash
 python -I -B scripts/meaning_packet.py --keywords-only --code-first --root PROJECT --reports-dir REPORTS --out-dir PACKETS --max-bytes 8000 --wide-bytes 24000
@@ -62,6 +62,8 @@ Meaning ranking is optional. It needs Python packages and a local ONNX embedding
 - **Windows graphics card**
 
   `python -m pip install numpy tokenizers onnxruntime-directml`
+
+  About 20 MB. It needs no separate driver kit, and it worked on a 50-series NVIDIA card where older CUDA builds may not.
 - **NVIDIA card with CUDA ready**
 
   `python -m pip install numpy tokenizers onnxruntime-gpu`
@@ -69,7 +71,7 @@ Meaning ranking is optional. It needs Python packages and a local ONNX embedding
 
   `python -m pip install numpy tokenizers onnxruntime`
 
-The model folder needs `tokenizer.json` and either `model.onnx` or `onnx/model.onnx`. Use that environment's Python to probe it.
+The model folder needs `tokenizer.json` and either `model.onnx` or `onnx/model.onnx`. `BAAI/bge-small-en-v1.5` (133 MB) is a good first model. Use that environment's Python to probe it.
 
 ~~~bash
 python -I -B scripts/meaning_packet.py --probe --model-dir MODEL
@@ -86,12 +88,28 @@ python -I -B scripts/meaning_packet.py --root PROJECT --report REPORTS/one.md --
 
 - Expect `"method": "keywords+meaning"`. Check `ran_on` for the device and `note` for any fallback.
 - Choose `--device auto`, `cpu`, `cuda` or `dml:N`. DirectML devices work only on Windows.
+- Let `--device auto` choose by timing. A laptop often lists its built-in graphics chip (`dml:0`) before its real card (`dml:1`).
+- On a graphics card, start at `--batch low`. The largest batch was the slowest at every length, and filling the card's memory stalled it. Keep the card's memory under about three quarters full.
 - Repeat `--model-dir` to merge several models. Add `@mean` to a folder whose model needs mean pooling.
 - Missing parts cause a keyword fallback with a `note`, not a failed row.
 
 ### Finding local models
 
 Use `--model-dir` for a specific model. Otherwise the script tries `PREFETCH_MODEL_DIR`, then model folders under `~/.cache/prefetch` and the search roots in `PREFETCH_MODEL_PLACES`. Separate search roots as you would for PATH. It can use BGE small and Jina code together. Check the probe’s `will_use` field. A held lane uses its own single model.
+
+### What ranking found
+
+One measured example: 54 real bugs, the reports stripped of every file name, 24,000-byte packets, a laptop with an 8 GB card.
+
+| Ranking | Faulty line in the packet | A no-tools Haiku reader then named the right file and line |
+|---|---:|---:|
+| Keywords | 33 of 54 | 31 |
+| Keywords and two models merged | 47 of 54 | 45 |
+| The same, 60,000-byte packet | 51 of 54 | |
+
+Alone, bge-small placed 41 and jina code 38. The two merged gave the best result measured, and two small models fit in 8 GB of card memory.
+
+Readers almost never guessed: 2 wrong answers in 270. When the code was not in the packet they said so, which is what makes a second pass work. Ask for that in your own steps: end with `ANSWER: path:line` or `ANSWER: not in packet`. [Grouped questions](#grouped-questions) use `needs_context` for the same purpose.
 
 ## Choose one-off or live
 

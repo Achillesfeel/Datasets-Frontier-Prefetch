@@ -9,6 +9,15 @@ Start with the [short guide](../SKILL.md). From this skill folder use `python -I
 - For a small set of commits in a clone, use [local Git](local-git.md). Batch independent remote reads with the [GitHub helper](github-reads.md).
 - A packet is source material. Check the coverage, freshness, permission boundary and content before use. A size warning does not start workers or approve spending.
 
+## Script first
+
+- Count and check by script first. It costs no model reading and is often the answer.
+- Do mechanical work before models. Count and hash first, then give model readers only what is left.
+- Write one script that does the whole read, then look at the result once. Many small tool calls each pay for the whole context again.
+- Avoid any search likely to run past two minutes. Whole-drive scans ran too long, and the index from `count.py` replaced them.
+- Extend an index already built rather than starting again. A second single-thread hash of 18 GB repeated `count.py`'s work.
+- Search live skill folders only. Archived `SKILL.md` copies flood searches (about 10,000 of about 13,225 on one disk).
+
 ## Meaning packet
 
 A one-off search can write two widths from a single ranking. Use one Markdown report per question. Each `reports/NAME.md` gives `packets/NAME.md` and, with `--wide-bytes`, `packets/wide/NAME.md`.
@@ -47,7 +56,7 @@ In the steps, ask the reader to say what it could not tell from what it was show
 
 ## Ask a reader
 
-Prefetch launches no reader. Use [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents) to plan one if the task needs judgement. For a single packet, pass `--packet` and `--prompt-file` to its `run_oneshot.py`. Use `--plan` first with the approved model and per-reader budget. Groups return arrays, so leave out `--contract`. Check their quotes with `questions.py check`. Never treat a matching quote as proof of the interpretation.
+Prefetch launches no reader. The chat that launches the readers runs these scripts. The readers get the packet in their prompt and need neither this skill nor a tool. Use [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents) to plan one if the task needs judgement. For a single packet, pass `--packet` and `--prompt-file` to its `run_oneshot.py`. Use `--plan` first with the approved model and per-reader budget. Groups return arrays, so leave out `--contract`. Check their quotes with `questions.py check`. Never treat a matching quote as proof of the interpretation.
 
 ## Keep a live project
 

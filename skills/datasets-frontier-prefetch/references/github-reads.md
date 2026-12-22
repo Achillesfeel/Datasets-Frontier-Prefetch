@@ -44,7 +44,7 @@ python -I -B scripts/prefetch.py --jq .name --first-line licenses/mit licenses/a
 - `--first-line` needs a filter for every endpoint.
 - `--jobs` accepts 1 to 16 and defaults to 8.
 
-For long batches, create `reads.txt` in UTF-8, or UTF-16 with a byte order mark, with one endpoint per line. Add a real tab and a filter to override `--jq` for that line.
+For long batches, use a list file, because a huge argument list can pass the Windows command-line limit of about 32,767 characters. Create `reads.txt` in UTF-8, or UTF-16 with a byte order mark, with one endpoint per line. Add a real tab and a filter to override `--jq` for that line.
 
 ```text
 python -I -B scripts/prefetch.py --jq .name --list-file reads.txt
@@ -94,3 +94,10 @@ Check `$LASTEXITCODE` in PowerShell or `$?` in bash straight after the command.
 - A `note` marks empty output, and a `warning` marks replaced bytes. Check both, even when `ok` is true.
 - Match returned IDs to your request before relying on them.
 - If a read still fails, report the endpoint and error. Do not substitute local data.
+
+## Before calling anything missing
+
+- Say where you looked.
+- Open every relevant folder and read every page of a listing to the end (`--paginate`). The item may be in the part not yet read.
+- When the task names one repository, look there, report "not in that repository" and leave a wider search to the user. When it names none, widen the search to the owner's other repositories (`gh api search/code` with a `user:OWNER` qualifier), because what one checkout lacks can be live in another.
+- Read across all branches, not only main, because unmerged work often sits on draft branches.

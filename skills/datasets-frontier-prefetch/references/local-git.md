@@ -11,7 +11,7 @@ Set `GIT_NO_LAZY_FETCH=1` in the environment. Leave out the `--no-lazy-fetch` op
 
 1. Run `git cat-file --batch-check` over every input ID. It prints one line per input, in input order and with duplicates kept. Each line reads `<id> <type> <size>` or `<id> missing`.
 2. Run one `git --no-pager show` over the unique IDs whose type is `commit`, and map each `%H` to its subject.
-3. Rebuild the result in input order, with duplicates. On a local-only task, report each `missing` ID or non-commit type as a gap. When GitHub lookup is in scope, use it for those items and label each item's source. Keep the repository intact. Resolving metadata needs no checkout switch or fetch. Both examples use a checkout path and full hexadecimal object IDs. Substitute your own values before running them. Use Bash 4 or later for the first example.
+3. Rebuild the result in input order, with duplicates. On a local-only task, report each `missing` ID or non-commit type as a gap. When GitHub lookup is in scope, use it for those items and label each item's source. Keep the repository intact. Resolving metadata needs no checkout switch or fetch. Both examples use a checkout path and full hexadecimal object IDs. Substitute your own values before running them. Use Bash 4 or later for the first example. Copy a recipe; do not rebuild it from memory.
 
 ```bash
 export GIT_NO_LAZY_FETCH=1
