@@ -67,7 +67,7 @@ python -I -B scripts/bridge.py LANE/index confirm "src/app.py" 12 "def main"
 - Read the printed verdict. The bridge exits 0 for both `CONFIRMED` and `NOT CONFIRMED`.
 - A match can sit within three lines. Look for `on that exact line` when the line number matters.
 - `CONFIRMED` proves the words are in the text the holder read. It does not prove the finding is right.
-- The verdict ends with a note. `unchanged since it was indexed` means the file's size and modified time match the index. The holder then answers from the text it holds without reading the file again. See [Limits](#limits).
+- The current holder reads the file on disk for each confirmation. The note `unchanged since it was indexed` means the size, timestamp and chunk fingerprints also match. A confirmation leaves the index alone. Restart any older holder after upgrading.
 
 ## Other live calls
 
@@ -128,7 +128,7 @@ python -I -B scripts/lane.py compare checked-a.tsv checked-b.tsv
 ```
 
 - `check` exits 5 when any finding is not confirmed.
-- Each `check` row records how it was checked, `holder` or `disk`. A `holder` verdict has the modified-time [limit](#limits).
+- Each `check` row records the route, `holder` or `disk`. Both read the file for confirmation. Check the exact-line flag separately.
 - `compare` exits 0 for agreement and 6 for a difference.
 - `compare` matches rows by path and line. All quotations at a location count, including repeated ones. Different wording, verdicts or exact-line flags produce a difference. The order of rows and the checker used do not matter.
 
@@ -154,8 +154,8 @@ python -I -B scripts/lane.py close LANE
 
 ## Limits
 
-- **Modified times.** `changed`, refresh, `confirm`, `lines` and a `check` through the holder compare size and modified time. They miss a same-size edit that keeps its old time, and a touched file can appear changed.
-- **Stale text.** After such an edit the holder still holds the old text. `confirm` can print `CONFIRMED` for words the file no longer has. Read the file itself to verify. To re-index, close the lane and open a new lane folder. Reopening the same lane reuses the old record. A later save that changes the size or modified time also makes the holder read the file again.
+- **Modified times.** Search, `changed`, refresh and `lines` can miss a same-size edit that keeps the original modification time. Use `confirm` or read the file directly to check a finding.
+- **Re-indexing.** For a new snapshot, close the lane and open one in a fresh directory. Reopening the same lane can reuse the old record. Confirmation alone never rewrites search results.
 - **Hashes.** Count hashes are reused when size and time match. They describe the last count, not the file now.
 - **Root label.** `ROOT.sha256` hashes the resolved root path, not the contents. Moving the root requires a new index.
 - **Unlabelled indexes.** Keep old ones for reporting only. Build a new index and never add the label by hand.

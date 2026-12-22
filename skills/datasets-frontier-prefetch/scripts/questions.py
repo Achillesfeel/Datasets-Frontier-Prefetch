@@ -3,6 +3,7 @@ This script never launches a model. Use a fresh output folder and a single trust
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -25,12 +26,63 @@ def read(folder, name):
     return path.read_text(encoding="utf8")
 
 
+def unique(pairs):
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return found
+
+
+def finite(text):
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError("nonfinite JSON number")
+    return number
+
+
+def loads(raw):
+    try:
+        return json.loads(raw, object_pairs_hook=unique, parse_float=finite, parse_constant=finite)
+    except RecursionError:
+        raise ValueError("JSON is nested too deeply") from None
+
+
+def load_retry(path):
+    """Read check output, including UTF8 BOM or UTF16 BOM files redirected by PowerShell."""
+    raw = path.read_bytes()
+    previous = loads(raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"))
+    rows = previous.get("results") if isinstance(previous, dict) else None
+    if not isinstance(rows, list) or any(
+            not isinstance(r, dict) or not isinstance(r.get("packet"), str)
+            or r.get("status") not in ("quote_checked", "needs_context", "invalid") for r in rows):
+        raise ValueError("retry file is not valid check output")
+    return rows
+
+
+def load_manifest(raw):
+    groups = loads(raw)
+    if not isinstance(groups, dict) or not groups or any(
+            not isinstance(g, list) or not g or any(not isinstance(t, dict) for t in g) for g in groups.values()):
+        raise ValueError("manifest must map each batch to a list of questions")
+    tasks = [t for g in groups.values() for t in g]
+    bound = ["batch_sha256" in t for t in tasks]
+    if any(bound) and not all(bound):
+        raise ValueError("manifest binds only some generated inputs (batch_sha256 missing from some questions)")
+    fields = ("packet", "sha256", "batch_sha256") if all(bound) else ("packet", "sha256")
+    if any(type(t.get("id")) is not int or any(not isinstance(t.get(k), str) for k in fields) for t in tasks):
+        raise ValueError("manifest has a malformed question")
+    if ([t["id"] for t in tasks] != list(range(1, len(tasks) + 1))
+            or len({t["packet"] for t in tasks}) != len(tasks)
+            or list(groups) != [f"batch-{n:04d}" for n in range(1, len(groups) + 1)]):
+        raise ValueError("manifest ids, packets or batches are repeated, missing or out of order")
+    return groups
+
+
 def pack(args):
     source = args.source
     names = sorted(p.name for p in source.glob("*.md"))
     if args.retry:
-        previous = json.loads(args.retry.read_text(encoding="utf8"))
-        names = [row["packet"] for row in previous["results"] if row["status"] == "needs_context"]
+        names = [row["packet"] for row in load_retry(args.retry) if row["status"] == "needs_context"]
     if len(set(names)) != len(names) or not names:
         raise ValueError("need at least one distinct packet, no duplicates")
     tasks = []
@@ -47,8 +99,10 @@ def pack(args):
     for start in range(0, len(tasks), args.size):
         group = tasks[start:start + args.size]
         stem = f"batch-{len(groups)+1:04d}"
-        groups[stem] = [info for info, _ in group]
-        (out / "in" / (stem + ".md")).write_text("\n\n".join(t for _, t in group), encoding="utf8", newline="\n")
+        text = "\n\n".join(t for _, t in group)
+        bound = digest(STEPS + "\n\n" + text)
+        groups[stem] = [{**info, "batch_sha256": bound} for info, _ in group]
+        (out / "in" / (stem + ".md")).write_text(text, encoding="utf8", newline="\n")
     (out / "manifest.json").write_text(json.dumps(groups, indent=1), encoding="utf8")
     (out / "in" / ".prefetch-array").write_text("Use generated steps without --contract.\n", encoding="utf8")
     return {"questions": len(tasks), "packets": len(groups), "job": str(out)}, 0
@@ -76,7 +130,7 @@ def verify(root, body, reply):
 
 
 def parse_group(raw, expected):
-    replies = json.loads(raw)
+    replies = loads(raw)
     if not isinstance(replies, list) or any(not isinstance(r, dict) or type(r.get("id")) is not int for r in replies):
         raise ValueError("expected an array with integer ids")
     if sorted(r["id"] for r in replies) != sorted(i["id"] for i in expected):
@@ -84,10 +138,12 @@ def parse_group(raw, expected):
     return {r["id"]: r for r in replies}
 
 
-def decide(args, task, reply):
+def decide(args, task, reply, text):
     body = read(args.source, task["packet"])
     if digest(body) != task["sha256"]:
         raise ValueError("packet changed")
+    if f"QUESTION {task['id']}\n{body}" not in text:
+        raise ValueError("manifest id does not match this packet in the generated input")
     if reply.get("status") == "needs_context":
         return {"status": "needs_context"}
     if reply.get("status") != "complete" or not isinstance(reply.get("answer"), str) or not reply["answer"].strip():
@@ -97,13 +153,47 @@ def decide(args, task, reply):
     return {"status": "quote_checked", **{key: reply[key] for key in ("file", "line", "quote", "answer")}}
 
 
+def basename(path):
+    """Last path component, for Windows and POSIX separators on any platform."""
+    return path.replace("\\", "/").rpartition("/")[2]
+
+
+def check_input(args, tasks, steps, text):
+    """Bind the current steps and batch input to the manifest; rebuild the input for older manifests."""
+    if "batch_sha256" in tasks[0]:
+        bound = digest(steps + "\n\n" + text)
+        if any(t["batch_sha256"] != bound for t in tasks):
+            raise ValueError("generated input or steps.txt changed after packing")
+        return
+    refusal = "older manifest without batch_sha256 cannot be validated: "
+    if steps != STEPS:
+        raise ValueError(refusal + "steps.txt differs from the expected steps")
+    blocks = []
+    for task in tasks:
+        try:
+            body = read(args.source, task["packet"])
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{refusal}cannot read original packet {task['packet']} ({exc})") from None
+        if digest(body) != task["sha256"]:
+            raise ValueError(f"{refusal}original packet {task['packet']} changed")
+        blocks.append(f"QUESTION {task['id']}\n{body}")
+    if text != "\n\n".join(blocks):
+        raise ValueError(refusal + "generated input differs from the original numbered questions")
+
+
 def check(args):
-    groups = json.loads(read(args.job, "manifest.json"))
+    groups = load_manifest(read(args.job, "manifest.json"))
     answers = args.job / "out"
-    launches = [json.loads(s) for s in read(answers, "results.jsonl").splitlines() if s.strip()]
-    latest, succeeded = {}, {}
+    launches = [loads(s) for s in read(answers, "results.jsonl").splitlines() if s.strip()]
+    latest, succeeded, mismatched = {}, {}, set()
     for launch in launches:
-        filename = Path(launch["answer"]).name
+        if (not isinstance(launch, dict) or not isinstance(launch.get("answer"), str)
+                or not isinstance(launch.get("packet", ""), str)
+                or not isinstance(launch.get("ok", False), bool)):
+            raise ValueError("malformed receipt in results.jsonl")
+        filename = basename(launch["answer"])
+        if "packet" in launch and basename(launch["packet"]) != filename.removesuffix(".answer.md") + ".md":
+            mismatched.add(filename)
         latest[filename] = launch.get("ok") is True
         if latest[filename]:
             succeeded[filename] = succeeded.get(filename, 0) + 1
@@ -111,15 +201,19 @@ def check(args):
     for stem, tasks in groups.items():
         try:
             filename = stem + ".answer.md"
+            if filename in mismatched:
+                raise ValueError("receipt packet does not match this answer's input file")
             if not latest.get(filename) or succeeded.get(filename) != 1:
                 raise ValueError("last attempt failed, or missing or repeated success")
+            text = read(args.job / "in", stem + ".md")
+            check_input(args, tasks, read(args.job, "steps.txt"), text)
             replies = parse_group(read(answers, stem + ".answer.md"), tasks)
         except (OSError, ValueError) as exc:
             rows.extend(dict(packet=t["packet"], status="invalid", reason=str(exc)) for t in tasks)
             continue
         for task in tasks:
             try:
-                result = decide(args, task, replies[task["id"]])
+                result = decide(args, task, replies[task["id"]], text)
             except (OSError, ValueError) as exc:
                 result = {"status": "invalid", "reason": str(exc)}
             rows.append({"packet": task["packet"], **result})

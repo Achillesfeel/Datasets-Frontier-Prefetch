@@ -53,7 +53,7 @@ Prefetch launches no reader. Use [Bare Agents](https://github.com/Achillesfeel/D
 
 1. Run `lane.py open` with a model and a lane directory outside the project. Continue only when `lane.py status` shows `held` and `live` true. With `held` false the lane has a count only.
 2. Ask `meaning_packet.py` for both widths or query `bridge.py` for a known line.
-3. Run `lane.py changed` and `lane.py check` before using a finding. The holder detects edits by size and modified time, so read the file itself where an edit may have kept both.
+3. Run `lane.py changed` and `lane.py check` before using a finding. A current holder re-reads the file for confirmation. Search and change lists still depend on size and modified time.
 4. Close only the lane you own. Inspect its closing page. Keep the SSD data private.
 
 See [live directory](live-directory.md) for the lower-level `count.py`, `index.py`, `holder.py` and `bridge.py` commands.

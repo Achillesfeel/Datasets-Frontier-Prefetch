@@ -96,7 +96,7 @@ Use `--model-dir` for a specific model. Otherwise the script tries `PREFETCH_MOD
 ## Choose one-off or live
 
 - **One-off** is the normal behaviour. Each run reads the project, embeds it if a model is ready, and stores no project index. With `--keywords-only` it loads no model.
-- **Live** uses `--live-index LANE/index` to ask a running holder. The holder refreshes once per batch and uses its own model. The refresh compares size and modified time, so see the [limits](live-directory.md#limits) for an edit that keeps both.
+- **Live** uses `--live-index LANE/index` to ask a running holder. The holder refreshes once per command and uses its own model. Updated clients send up to 16 reports per request when the holder supports batching. Older holders receive individual requests. The refresh compares size and modified time, so see the [limits](live-directory.md#limits) for an edit that keeps both.
 
 ~~~bash
 python -I -B scripts/meaning_packet.py --live-index LANE/index --root PROJECT --reports-dir REPORTS --out-dir PACKETS-live --code-first --max-bytes 8000 --wide-bytes 24000
@@ -107,6 +107,8 @@ python -I -B scripts/meaning_packet.py --live-index LANE/index --root PROJECT --
 - Read [live directory](live-directory.md) before you start or repair a holder.
 
 ## Grouped questions
+
+Keep the generated inputs, steps and receipts together. The checker rejects changed inputs or steps and mismatched packet names. It can verify older manifests by reconstructing the original batch.
 
 Fix failed rows first, because `pack` cannot see missing packets. Keep each job inside one project and permission boundary.
 
@@ -135,7 +137,7 @@ Prepare one second pass if any rows say `needs_context`.
 python -I -B scripts/questions.py pack PACKETS/wide SECOND --retry checked.json
 ~~~
 
-- Save `checked.json` as UTF-8 without a byte order mark. Older Windows PowerShell redirection uses UTF-16, which `--retry` refuses.
+- Save `checked.json` as UTF-8 with or without a byte order mark, or as UTF-16 with a byte order mark.
 - Check that existing authorisation and remaining spend cover `SECOND`.
 
 ~~~bash

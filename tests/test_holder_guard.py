@@ -50,7 +50,7 @@ class ReadableTests(unittest.TestCase):
         self.assertEqual(self.reads, ["src/app.py"])
 
     def test_quote_is_nonempty_and_matches_the_whole_number(self):
-        self.held.lines = lambda *a: {"found":True, "lines":[[1,"LIMIT = 300"]]}
+        (self.root / "src/app.py").write_text("LIMIT = 300\n", encoding="utf-8")
         for q in ["LIMIT = 30", "", "   "]:
             self.assertFalse(self.held.confirm("src/app.py",1,q)["confirmed"])
         self.assertTrue(self.held.confirm("src/app.py",1,"LIMIT = 300")["on_that_exact_line"])

@@ -7,7 +7,8 @@ It loads the index from its SSD copy (never the project), then stays up. While i
   - Every --every seconds, and when asked, it walks ROOT (nothing opened), re-reads only files whose size or
     modified time changed, embeds only chunks it has never seen, and writes them to the SSD copy as well.
   - Each answer about a file first checks that one file's size and time on disk. A changed file is re-read then
-    and there, and the answer says so. A same-size edit with an unchanged timestamp can evade this check.
+    and there, and the answer says so. A same-size edit with an unchanged timestamp can evade this check, so
+    confirm does not rely on it: it reads the file itself every time, without embedding anything.
 It listens on this computer only, needs the token from LIVE.json, changes nothing in ROOT, and never loads a file
 that looks like a secret. Use bridge.py to talk to it.
 """
@@ -32,6 +33,11 @@ import reservation  # noqa: E402
 import save  # noqa: E402
 
 CANDIDATES = 2000
+CACHE_CHARS = 4_000_000                   # most chunk text one cached keyword index may cover
+TABLE_CHUNKS = 10_000                     # most chunks one keyword table may cover, when they are more than CANDIDATES
+TABLE_CHARS = 8_000_000                   # and most text, paths included
+TERM_CHARS = 8_000_000                    # most text the word counts kept for ask and for larger corpora may cover
+BATCH_SECONDS = 2.0                      # a batch starts no further report after this long
 
 
 def body_of(text):
@@ -51,6 +57,9 @@ class Held:
         self.texts = [x for n in m["shards"] for x in json.loads((self.dir / f"texts-{n:05d}.json").read_text(encoding="utf-8"))]
         self.row = {h: i for i, h in enumerate(self.hashes)}
         self.files, self.where = {}, {}
+        # code_first -> (rows, chunks, Keywords) of a small corpus, ("table", code_first) -> _table() of a larger one.
+        self.small = {}                                    # replaced on any change
+        self.terms = mp.TermCounts(TERM_CHARS)             # keyed by content, so it outlives changes
         if (self.dir / "files.jsonl").exists():
             self._load_files()
         self.copies = {}
@@ -124,6 +133,7 @@ class Held:
             self.gpu_lock.release()
 
     def _set_file(self, r):
+        self.small = {}
         old = self.files.get(r["p"])
         if old:
             for a, b, h in old["c"]:
@@ -160,6 +170,7 @@ class Held:
         if new_h:
             vec = self.embed(new_t)
             with self.lock:
+                self.small = {}
                 self.saver.add(new_h, vec, new_t)
                 self.vec = np.vstack([self.vec, vec.astype(np.float32)])
                 for h, x in zip(new_h, new_t):
@@ -254,9 +265,34 @@ class Held:
                     got[a + k] = s
         return {"found": True, "path": rel, "note": note, "lines": [[n, got[n]] for n in sorted(got)]}
 
+    def fresh_lines(self, rel, first, last):
+        """The same answer as lines(), but always from the file on disk: a restored size and time cannot hide an edit.
+        Nothing is embedded and the index is left alone."""
+        rel = rel.replace("\\", "/")
+        if not self.readable(rel):
+            return {"found": False, "note": "not an indexed text file, and not one the holder may read"}
+        p = self.root / rel
+        try:
+            st = p.stat()
+            text = mp.code_packet.decode(p.read_bytes())[0]
+        except FileNotFoundError:
+            return {"found": False, "note": "the file is not on disk"}
+        except OSError:
+            return {"found": False, "note": "the file could not be read"}
+        r = self.files.get(rel)
+        if not r:
+            note = "the file was not indexed yet; it was read just now"
+        elif ((r["s"], r["m"]) == (st.st_size, st.st_mtime_ns)
+              and [list(c) for c in r["c"]] == [[c[0], c[1], c[3]] for c in indexer.file_chunks(text)]):
+            note = "unchanged since it was indexed"
+        else:
+            note = "the file had changed; it was re-read just now"
+        return {"found": True, "path": rel, "note": note,
+                "lines": [[n, s] for n, s in enumerate(text.splitlines(), 1) if first <= n <= last]}
+
     def confirm(self, rel, line, quote, margin=3):
         """Is this text really at this place? The check an agent runs on one finding instead of trusting a summary."""
-        out = self.lines(rel, max(1, line - margin), line + margin)
+        out = self.fresh_lines(rel, max(1, line - margin), line + margin)
         if not out.get("found"):
             return {"confirmed": False, **out}
         squash = lambda s: " ".join(s.split())
@@ -295,7 +331,7 @@ class Held:
             top = np.argpartition(-scores, min(CANDIDATES, len(scores) - 1))[:CANDIDATES]
             top = top[np.argsort(-scores[top])]
             texts = [self.texts[i] for i in top]
-        order = mp.fuse(list(range(len(top))), mp.Keywords(texts).order(report))
+        order = mp.fuse(list(range(len(top))), mp.Keywords(texts, term_counts=self.terms).order(report))
         text, shown = "# The report\n\n" + report.strip() + "\n\n## Code chosen for this report, most relevant first\n", 0
         for j in order:
             i = int(top[j])
@@ -311,27 +347,78 @@ class Held:
             shown += 1
         return {"packet": text, "seconds": round(time.perf_counter() - t, 3), "chunks_shown": shown, "searched": len(self.hashes)}
 
+    def _table(self, rows, places, code_first):
+        """(rows, file-order number of each row, row number of each file-order number, chunk maker, KeywordTable), or
+        None when these chunks are over the limits or two rows are at one place."""
+        if (len(rows) > TABLE_CHUNKS or len(set(places)) < len(places)
+                or sum(len(p[0]) + len(self.texts[i]) for i, p in zip(rows, places)) > TABLE_CHARS):
+            return None
+        in_file_order = sorted(range(len(rows)), key=places.__getitem__)
+        at = [(places[j], rows[j]) for j in in_file_order]
+
+        def chunk(p):                                      # no text is copied into the table; a row's text never changes
+            place, i = at[p]
+            return (*place, body_of(self.texts[i]))
+        row_number = np.array(in_file_order)
+        file_number = np.empty_like(row_number)
+        file_number[row_number] = np.arange(len(rows))
+        return (np.array(rows), file_number, row_number, chunk,
+                mp.KeywordTable(lambda p: mp.as_doc(chunk(p)), tokens=mp.code_words if code_first else mp.words))
+
     def ranked(self, report, limit, code_first=False):
         """The best chunks for meaning_packet.py --live-index to render: enough to fill limit bytes, best first.
-        Only chunks still in a file are ranked and, with code_first, only those in implementation files."""
+        Only chunks still in a file are ranked and, with code_first, only those in implementation files.
+        When every permitted chunk is a candidate, the chunks and their keyword index are kept until a file changes.
+        When there are more, up to the TABLE limits, the word counts of each chunk that was a candidate are.
+        Otherwise only the word counts of recent candidates are kept, up to TERM_CHARS."""
         q = self.embed([report])[0].astype(np.float32)
+        code_first = bool(code_first)
         with self.lock:
-            allowed = {rel for rel in self.files if not code_first or mp.implementation(rel)}
-            rows, places = [], []
-            for i, h in enumerate(self.hashes):
-                place = next((p for p in self.where.get(h, ()) if p[0] in allowed), None)
-                if place:
-                    rows.append(i)
-                    places.append(place)
-            if not rows:
-                return {"chunks": [], "searched": 0, "ran_on": self.device}
-            scores = (self.vec @ q)[rows]
-            top = np.argsort(-scores, kind="stable")[:CANDIDATES]
-            # In file order, because Keywords treats the chunk before as the neighbour in the same file.
-            found = sorted((*places[j], body_of(self.texts[rows[j]]), float(scores[j])) for j in top)
-        meaning = sorted(range(len(found)), key=lambda i: (-found[i][4], i))
-        kw = mp.Keywords([mp.as_doc(c) for c in found], tokens=mp.code_words if code_first else mp.words)
-        chosen = (found[i][:4] for i in mp.fuse(kw.order(report), meaning))
+            cache = self.small                             # a change replaces the dict, so a late store below cannot go stale
+            kept, table = cache.get(code_first), cache.get(("table", code_first))
+            if kept:
+                rows, found, kw = kept
+                searched = len(rows)
+                scores = (self.vec @ q)[rows].tolist()
+            elif not table:
+                allowed = {rel for rel in self.files if not code_first or mp.implementation(rel)}
+                rows, places = [], []
+                for i, h in enumerate(self.hashes):
+                    place = next((p for p in self.where.get(h, ()) if p[0] in allowed), None)
+                    if place:
+                        rows.append(i)
+                        places.append(place)
+                if not rows:
+                    return {"chunks": [], "searched": 0, "ran_on": self.device}
+                if len(rows) > CANDIDATES:
+                    table = self._table(rows, places, code_first)
+                    if table:
+                        cache[("table", code_first)] = table
+            if table:
+                rows, file_number, row_number, make, kw = table
+                searched = len(rows)
+                scores = (self.vec @ q)[rows]
+                picked = np.sort(file_number[np.argsort(-scores, kind="stable")[:CANDIDATES]])
+                scores, picked = scores[row_number[picked]].tolist(), picked.tolist()
+            elif not kept:
+                searched = len(rows)
+                scores = (self.vec @ q)[rows]
+                top = np.argsort(-scores, kind="stable")[:CANDIDATES]
+                # In file order, because Keywords treats the chunk before as the neighbour in the same file.
+                ordered = sorted((*places[j], body_of(self.texts[rows[j]]), float(scores[j]), rows[j]) for j in top)
+                found, scores, rows = [c[:4] for c in ordered], [c[4] for c in ordered], [c[5] for c in ordered]
+        if not kept and not table:
+            # Two rows at one place would be ordered by score, which differs per report, so those are not kept.
+            keep = len({c[:3] for c in found}) == searched and sum(len(c[3]) for c in found) <= CACHE_CHARS
+            kw = mp.Keywords([mp.as_doc(c) for c in found], tokens=mp.code_words if code_first else mp.words,
+                             term_counts=None if keep else self.terms)
+            if keep:
+                cache[code_first] = (rows, found, kw)
+        meaning = sorted(range(len(scores)), key=lambda i: (-scores[i], i))
+        if table:
+            chosen = (make(picked[i]) for i in mp.fuse(kw.order(report, picked), meaning))
+        else:
+            chosen = (found[i] for i in mp.fuse(kw.order(report), meaning))
         if code_first:
             chosen = mp.compact(chosen)
         out, size = [], 0
@@ -340,7 +427,26 @@ class Held:
             size += sum(len(mp.code_packet.clip(s).encode("utf-8")) + 8 for s in chunk[3].splitlines())
             if size > limit:                               # the one that overflows goes too: render may shorten it
                 break
-        return {"chunks": out, "searched": len(rows), "ran_on": self.device}
+        return {"chunks": out, "searched": searched, "ran_on": self.device}
+
+    def ranked_many(self, reports, limit, code_first=False):
+        """ranked() for each report in order, embedded one at a time so each answer is the one it gets alone.
+        The answers end early, even at none, before a report that fails, and once they are large or took long.
+        The caller asks again for the rest, and asks /chunks when there is no answer, so an error shows there."""
+        if (not isinstance(reports, list) or not 1 <= len(reports) <= mp.BATCH_REPORTS
+                or not all(isinstance(r, str) for r in reports)):
+            raise ValueError(f"reports must be a list of 1 to {mp.BATCH_REPORTS} texts")
+        t, size, answers = time.perf_counter(), 0, []
+        for report in reports:
+            try:
+                out = self.ranked(report, limit, code_first)
+            except Exception:
+                break
+            answers.append(out)
+            size += sum(len(c[3]) for c in out["chunks"])
+            if size >= mp.BATCH_BYTES or time.perf_counter() - t >= BATCH_SECONDS:
+                break
+        return {"answers": answers}
 
     def copies_of(self, rel):
         rel = rel.replace("\\", "/")
@@ -363,8 +469,15 @@ class Held:
                 "card_idle_seconds": round(time.monotonic() - self.gpu_used)}
 
 
+CANNOT_START = 2                          # exit code for an error that every start would repeat; argparse uses it too
+
+
 def start(a):
-    held = Held(a.root, a.index, a.model, a.count)
+    try:
+        held = Held(a.root, a.index, a.model, a.count)
+    except (SystemExit, FileNotFoundError, NotADirectoryError, ModuleNotFoundError, ValueError, KeyError, TypeError, EOFError) as exc:
+        print(f"start: the holder cannot start: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(CANNOT_START) from exc
     res = reservation.Reservation(a.index)
     if a.reserve:
         n = res.hold_all()
@@ -395,18 +508,22 @@ def start(a):
                 return self._send({"error": "wrong or missing token"}, 403)
             held.asked += 1
             try:
-                b = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                length = int(self.headers.get("Content-Length") or 0)
+                if self.path == "/chunks-many" and not 0 <= length <= 2 * mp.BATCH_BYTES:
+                    raise ValueError("the batch is too large")
+                b = json.loads(self.rfile.read(length) or b"{}")
                 if self.path == "/stop":
                     self._send({"stopping": True})
                     threading.Thread(target=server.shutdown, daemon=True).start()
                     return
                 out = {"/ask": lambda: held.ask(b.get("report", ""), int(b.get("max_bytes") or 24000)),
                        "/chunks": lambda: held.ranked(b["report"], int(b["max_bytes"]), b.get("code_first") is True),
+                       "/chunks-many": lambda: held.ranked_many(b["reports"], int(b["max_bytes"]), b.get("code_first") is True),
                        "/lines": lambda: held.lines(b["path"], int(b["first"]), int(b["last"])),
                        "/confirm": lambda: held.confirm(b["path"], int(b["line"]), b["quote"]),
                        "/find": lambda: held.find(b["text"], int(b.get("limit") or 20)),
                        "/copies": lambda: held.copies_of(b["path"]),
-                       "/refresh": held.refresh,
+                       "/refresh": lambda: {**held.refresh(), "batch_reports": mp.BATCH_REPORTS},   # says /chunks-many is here
                        "/status": held.status}[self.path]()
             except (KeyError, ValueError, TypeError, AttributeError) as exc:
                 return self._send({"error": f"missing, unknown or malformed: {exc}"}, 400)
@@ -463,6 +580,34 @@ def start(a):
         print("stopped: LIVE.json removed", flush=True)
 
 
+def check_start(a):
+    """Stop on a mistake that would end every start the same way: a wrong root binding, port or model, a malformed
+    manifest or a missing shard file."""
+    try:
+        if not 0 <= a.port <= 65535:
+            raise ValueError("--port must be between 0 and 65535")
+        if not Path(a.model).is_dir():
+            raise ValueError(f"the model folder does not exist: {a.model}")
+        count.bind_root(a.root, a.index, create=False)
+        if a.count:
+            count.bind_root(a.root, a.count, create=False)
+        m = json.loads((Path(a.index) / "manifest.json").read_text(encoding="utf-8"))
+        if not isinstance(m, dict):
+            raise ValueError("manifest.json is not an object")
+        if type(m.get("max_tokens")) is not int or m["max_tokens"] <= 0:
+            raise ValueError("manifest.json has no valid max_tokens")
+        if not isinstance(m.get("shards"), list) or any(type(n) is not int or n < 0 for n in m["shards"]):
+            raise ValueError("manifest.json has no valid list of shards")
+        if "model" in m and Path(str(m["model"])).name != Path(a.model).name:
+            raise ValueError(f"the index was made with another model: {m['model']}")
+        for n in m["shards"]:
+            for name in (f"vectors-{n:05d}.npy", f"hashes-{n:05d}.txt", f"texts-{n:05d}.json"):
+                if not (Path(a.index) / name).is_file():
+                    raise ValueError(f"the index is missing {name}")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise SystemExit(f"keep: the holder cannot start: {exc}") from exc
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -482,11 +627,15 @@ def main():
     a = ap.parse_args()
     if a.cmd == "keep":
         import subprocess
+        child = ap.parse_args(["start", *a.rest])          # bad arguments end here, not in a child started for ever
         while True:
+            check_start(child)
             code = subprocess.run([sys.executable, "-u", __file__, "start", *a.rest]).returncode
             if code == 0:
                 print("keep: the holder was stopped on purpose", flush=True)
                 return
+            if code == CANNOT_START:
+                raise SystemExit(code)                     # the child has said why; another start would end the same way
             print(f"keep: the holder ended with code {code}; starting it again in 2 seconds", flush=True)
             time.sleep(2)
     start(a)

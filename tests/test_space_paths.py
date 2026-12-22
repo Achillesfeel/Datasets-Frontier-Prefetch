@@ -91,6 +91,10 @@ class HolderSpaceTests(unittest.TestCase):
 
     def test_keep_hands_each_path_on_whole(self):
         index, model = str(Path(self.tmp.name, "an index")), str(Path(self.tmp.name, "a model"))
+        Path(model).mkdir()
+        holder.count.bind_root(self.root, index)
+        (Path(index) / "manifest.json").write_text(
+            json.dumps({"model": Path(model).name, "max_tokens": 256, "shards": []}), encoding="utf-8")
         seen = []
 
         def fake_run(cmd, *a, **k):

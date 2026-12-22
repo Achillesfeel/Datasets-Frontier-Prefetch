@@ -61,6 +61,17 @@ class Questions(unittest.TestCase):
         (self.answer.parent/"results.jsonl").write_text(json.dumps({"answer":self.answer.name,"ok":False}))
         self.assertEqual(q.check(self.args)[1],1)
 
+    def test_altered_input_or_receipt_cannot_verify_a_quote(self):
+        file = self.args.job/"in/batch-0001.md"
+        original = file.read_bytes()
+        file.write_bytes(original + b"extra")
+        self.assertEqual(q.check(self.args)[1], 1)
+        file.write_bytes(original)
+        self.assertEqual(q.check(self.args)[1], 0)
+        receipt = {"answer": self.answer.name, "packet": "wrong.md", "ok": True}
+        (self.answer.parent/"results.jsonl").write_text(json.dumps(receipt))
+        self.assertEqual(q.check(self.args)[1], 1)
+
 
 if __name__=="__main__":
     unittest.main()

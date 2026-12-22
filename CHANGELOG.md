@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.9.2
+
+- Check quotes against the file on disk even when an edit keeps its size and timestamp. Search still uses the index.
+- Batch compatible live searches and reuse keyword counts in RAM. Reject invalid startup inputs before repeatedly restarting the holder.
+- Check grouped answers against the generated input, instructions and receipts. Accept UTF-8 and BOM-marked UTF-16 retry files.
+
 ## 1.9.1
 
 Use `datasets-frontier-prefetch` for the plugin and its skill. Repository links, examples and checks now use the Datasets Frontier names. Existing Python file names and job fields still work.
