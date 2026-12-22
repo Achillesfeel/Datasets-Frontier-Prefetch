@@ -9,7 +9,7 @@
       "name": "datasets-frontier-prefetch",
       "source": "./",
       "description": "Build numbered packets from local files or plain questions, keep a project in RAM for repeat lookups and check quotes against current source. Gather evidence without launching readers.",
-      "version": "1.10.0"
+      "version": "1.11.0"
     },
     {
       "name": "datasets-frontier-bare-agents",

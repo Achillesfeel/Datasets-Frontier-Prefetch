@@ -29,7 +29,7 @@ class ReadableTests(unittest.TestCase):
         self.held = holder.Held.__new__(holder.Held)
         self.held.root, self.held.files = self.root, {}
         self.reads = []
-        self.held._reindex = lambda rels: self.reads.extend(rels) or 0
+        self.held._reindex = lambda rels, *unread: self.reads.extend(rels) or 0
 
     def tearDown(self):
         self.tmp.cleanup()

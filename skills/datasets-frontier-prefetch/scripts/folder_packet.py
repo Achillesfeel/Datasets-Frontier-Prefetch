@@ -24,6 +24,9 @@ from pathlib import Path
 import stat
 import sys
 
+if sys.version_info < (3, 10):   # the oldest version the suite is run on
+    sys.exit("folder_packet.py needs Python 3.10 or later")
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import packet  # noqa: E402
 
@@ -44,14 +47,27 @@ def scan(root, *, out=None, unseen=None):
     texts, count, size, kinds, secrets = [], Counter(), Counter(), Counter(), 0
     unseen = [] if unseen is None else unseen
     try:
-        packets = Path(out).parent.resolve().relative_to(Path(root).resolve()).parts if out else None
-    except ValueError:
-        packets = None                             # the usual case: packets go outside the folder
+        packets = os.stat(Path(out).parent) if out else None   # matched by identity: spelling and letter case vary
+    except (OSError, ValueError):
+        packets = None                             # no out-dir yet, so no earlier packets
     for here, dirs, files in os.walk(root, onerror=lambda e: unseen.append(Path(e.filename or root).relative_to(root).as_posix())):
         secrets += sum(1 for d in dirs if d.lower() in packet.SECRET_FOLDERS)
-        dirs[:] = sorted(d for d in dirs if d.lower() not in packet.SECRET_FOLDERS and d not in packet.SKIP_FOLDERS
-                         and not os.path.islink(os.path.join(here, d)) and not is_junction(os.path.join(here, d)))
         rel = Path(here).relative_to(root).parts
+        try:
+            beside = packets is not None and os.path.samestat(os.stat(here), packets)
+        except OSError:
+            beside = False
+        kept = []
+        for d in sorted(dirs):
+            full = os.path.join(here, d)
+            if d.lower() in packet.SECRET_FOLDERS or d in packet.SKIP_FOLDERS or os.path.islink(full):
+                continue
+            link = is_junction(full)
+            if link is None:                       # link status unknown: not walked, but named
+                unseen.append("/".join(rel + (d,)))
+            elif not link:
+                kept.append(d)
+        dirs[:] = kept
         part = "/".join(rel[:2]) or "."
         for name in sorted(files):
             full = os.path.join(here, name)
@@ -63,7 +79,7 @@ def scan(root, *, out=None, unseen=None):
                 else:
                     unseen.append("/".join(rel + (name,)))
                 continue
-            if stat.S_ISLNK(info.st_mode) or rel == packets and own_packet(full, Path(out).name):
+            if stat.S_ISLNK(info.st_mode) or beside and own_packet(full, Path(out).name):
                 continue
             n = info.st_size
             count[part] += 1
@@ -71,7 +87,7 @@ def scan(root, *, out=None, unseen=None):
             kinds[os.path.splitext(name)[1].lower() or "(none)"] += 1
             if packet.looks_secret(name):
                 secrets += 1
-            elif os.path.splitext(name)[1].lower() in TEXT and 0 < n:
+            elif os.path.splitext(name)[1].lower() in TEXT and 0 < n and not (name.startswith("._") and apple_double(full)):
                 texts.append(("/".join(rel + (name,)), n))
     return texts, count, size, kinds, secrets
 
@@ -83,6 +99,15 @@ def own_packet(path, out_name):
         return False
     try:
         return packet.is_packet(path, MARKER)
+    except OSError:
+        return False
+
+
+def apple_double(path):
+    """True for the ._name twin macOS keeps beside a file on a disk without resource forks: metadata, not text."""
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"\x00\x05\x16\x07"
     except OSError:
         return False
 
@@ -99,7 +124,7 @@ def is_junction(path):
     try:
         return bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
     except OSError:
-        return True  # Skip a directory whose link status could not be checked.
+        return None  # Could not be checked: scan skips the directory and names it as unseen.
 
 
 def order(texts):
@@ -162,6 +187,9 @@ def tree_rows(parts, count, size, budget):
 def build(root, max_bytes, head, out=None):
     root, unseen = Path(root), []
     texts, count, size, kinds, secrets = scan(root, out=out, unseen=unseen)
+    if "." in unseen:                              # the folder itself: nothing was read, so there is no packet
+        raise OSError("cannot list the folder (permission denied? on macOS, grant the terminal "
+                      "Files and Folders or Full Disk Access)")
     total, mb = sum(count.values()), sum(size.values()) / 1e6
     parts = sorted(count)
     lines = [MARKER, f"Folder: {root.as_posix()}",
@@ -223,27 +251,42 @@ def build(root, max_bytes, head, out=None):
 
 def make(index, folder, out, max_bytes, head):
     row = {"index": index, "folder": str(folder), "out": str(out), "ok": False}
-    if not Path(folder).is_dir():
-        return row | {"error": "not a folder"}
-    if out.exists() and not packet.is_packet(out, MARKER):
-        return row | {"error": "the output file exists and is not a folder packet; not replaced"}
     try:
+        if not Path(folder).is_dir():
+            return row | {"error": "not a folder"}
+        if out.exists() and not packet.is_packet(out, MARKER):
+            return row | {"error": "the output file exists and is not a folder packet; not replaced"}
         text, facts = build(folder, max_bytes, head, out)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(text, encoding="utf-8", newline="\n")
+        tmp = out.with_name(f"packet.{os.getpid()}.tmp")   # same directory, so the replace is one step
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+            os.replace(tmp, out)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
     except (OSError, ValueError) as exc:
         return row | {"error": str(exc)}
     note = facts.pop("note", None)
     return row | facts | {"ok": True, "bytes": len(text.encode("utf-8"))} | ({"note": note} if note else {})
 
 
+def resolved(path):
+    """Path.resolve() without its RuntimeError for a link loop (Python before 3.13): a loop stays as written."""
+    return Path(os.path.realpath(Path(path)))
+
+
 def out_names(folders):
     """One packet name per folder; folders that share a name get their parent's name in front, and a name that is
     still taken gets a number. Case is ignored, as Data.md and data.md are one file on Windows and macOS."""
-    names = [Path(f).resolve().name or "root" for f in folders]
-    names = [n if names.count(n) == 1 else f"{Path(f).resolve().parent.name}-{n}" for f, n in zip(folders, names)]
+    names = [resolved(f).name or "root" for f in folders]
+    names = [n if names.count(n) == 1 else f"{resolved(f).parent.name}-{n}" for f, n in zip(folders, names)]
     wanted, given = {n.casefold() for n in names}, {}          # given: name in lower case -> its folder
-    for i, folder in enumerate(Path(f).resolve() for f in folders):
+    for i, folder in enumerate(resolved(f) for f in folders):
         name, k = names[i], 1
         while given.get(name.casefold(), folder) != folder or k > 1 and name.casefold() in wanted:
             k += 1

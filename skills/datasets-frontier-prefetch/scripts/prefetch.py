@@ -36,7 +36,7 @@ def endpoint(value):
         raise ValueError("Each REST endpoint must be a single path with URL-encoded spaces.")
     if value.startswith("//") or "\\" in value or "#" in value:
         raise ValueError(REFUSED)
-    value = value.removeprefix("/")
+    value = value[1:] if value.startswith("/") else value  # str.removeprefix needs Python 3.9
     parsed = urlsplit(value)
     path = parsed.path
     for _ in range(10):  # decode until stable, so %2e%2e and %252e%252e are both seen as ..
@@ -110,8 +110,8 @@ class Limits:
 
     def hold(self, name):
         """(seconds left, is it the secondary limit, sentence) for the longest hold on this limit, or None."""
-        now = time.monotonic()
         with self.locks[name]:
+            now = time.monotonic()  # after any wait for a lookup, so the time left is the real one
             found = [(round(self.holds[key][0] - now, 3), key == "secondary", self.holds[key][1])
                      for key in (name, "secondary") if key in self.holds]
         return max((item for item in found if item[0] > 0), default=None)
@@ -153,6 +153,38 @@ class Limits:
                                     "Try again after that.")
 
 
+def run_capped(command, timeout, max_bytes):
+    """Run gh as subprocess.run does, but kill it once its output passes max_bytes. Returns (run, was it stopped)."""
+    proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out, err, stopped = [], [], []
+
+    def read_out():
+        total = 0
+        for chunk in iter(lambda: proc.stdout.read1(65536), b""):
+            out.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                stopped.append(True)
+                proc.kill()
+                break
+
+    readers = [threading.Thread(target=read_out, daemon=True),
+               threading.Thread(target=lambda: err.append(proc.stderr.read()), daemon=True)]
+    for reader in readers:
+        reader.start()
+    try:
+        proc.wait(timeout=timeout)
+    except BaseException:  # as subprocess.run does: no gh is left running after a timeout or Ctrl-C
+        proc.kill()
+        raise
+    finally:
+        for reader in readers:
+            reader.join()
+        proc.stdout.close()
+        proc.stderr.close()
+    return subprocess.CompletedProcess(command, proc.returncode, b"".join(out), b"".join(err)), bool(stopped)
+
+
 def read_one(gh, path, jq, first_line=False, max_bytes=0, paginate=False, deadline_at=None, limits=None):
     command = [gh, "api", "--method", "GET"]
     if paginate:
@@ -169,7 +201,7 @@ def read_one(gh, path, jq, first_line=False, max_bytes=0, paginate=False, deadli
     cap = None if paginate and deadline_at is not None else CALL_TIMEOUT
     for attempt in range(4):
         hold = limits.hold(name)
-        if hold:
+        while hold:  # read again after each sleep: another worker's refusal may have moved the hold
             delay, secondary, why = hold
             room = float("inf") if deadline_at is None else deadline_at - time.monotonic()
             if secondary or deadline_at is None:
@@ -180,7 +212,11 @@ def read_one(gh, path, jq, first_line=False, max_bytes=0, paginate=False, deadli
                 return row
             if secondary:
                 waited += delay
+            ends = time.monotonic() + delay
             time.sleep(delay)
+            hold = limits.hold(name)
+            if hold and time.monotonic() + hold[0] < ends + 1:
+                break  # the hold that was just waited for, not a later one
         limit = cap
         if deadline_at is not None:
             remaining = deadline_at - time.monotonic()
@@ -189,13 +225,22 @@ def read_one(gh, path, jq, first_line=False, max_bytes=0, paginate=False, deadli
                 return row
             limit = remaining if cap is None else min(cap, remaining)
         try:
-            run = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=limit)
+            if paginate and max_bytes:  # stop gh at the cap, so it requests no further pages
+                run, stopped = run_capped(command, limit, max_bytes)
+            else:
+                run, stopped = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                                              timeout=limit), False
         except subprocess.TimeoutExpired:
             row.update(exit=124, error=DEADLINE_ERROR if cap is None or limit < cap
                        else f"GitHub CLI timed out after {CALL_TIMEOUT} seconds.")
             return row
         except (OSError, ValueError) as exc:  # ValueError: a filter with a NUL cannot be an argument
             row["error"] = str(exc)
+            return row
+        if stopped:
+            row.update(bytes=len(run.stdout),
+                       error=f"response of at least {len(run.stdout)} bytes exceeds --max-bytes {max_bytes}; "
+                             "gh was stopped there, so the size is a lower bound")
             return row
         if run.returncode:
             code, error = failure(run)
@@ -306,6 +351,7 @@ def main(argv=None):
         parser.error("--max-bytes must be 0 or greater.")
     if not args.deadline > 0:
         parser.error("--deadline must be greater than 0.")
+    args.jq = args.jq or None  # an empty filter is no filter, as in a list file
     entries = [(path, args.jq) for path in args.paths]
     try:
         if args.list_file:
@@ -349,10 +395,23 @@ def main(argv=None):
         for i, row in enumerate(list(rows)):
             if row is None:
                 emit(i, {"path": paths[i], "ok": False, "exit": 124, "data": None, "error": DEADLINE_ERROR})
+    except KeyboardInterrupt:  # print the finished rows now: the caller exits with 130 and never comes back here
+        if not args.jsonl:
+            done = [row or {"path": paths[i], "ok": False, "exit": 130, "data": None,
+                            "error": "interrupted before it finished"}
+                    for i, row in enumerate(rows)]
+            try:
+                print(json.dumps(done, allow_nan=False), flush=True)
+            except (OSError, ValueError):
+                pass
+        raise
     finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+        try:
+            pool.shutdown(wait=False, cancel_futures=True)
+        except TypeError:  # Python 3.8 has no cancel_futures
+            pool.shutdown(wait=False)
     if not args.jsonl:
-        print(json.dumps(rows, allow_nan=False))
+        print(json.dumps(rows, allow_nan=False), flush=True)
     return 0 if all(row["ok"] for row in rows) else 1
 
 
@@ -362,3 +421,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:  # a normal exit would wait for the workers, which may sleep for a minute and then call gh
         print("Interrupted.", file=sys.stderr, flush=True)
         os._exit(130)
+    except BrokenPipeError:  # the reader closed the pipe (| head): stop quietly, as a shell reports SIGPIPE (128 + 13)
+        os._exit(141)  # skips the flush of the closed stdout and the wait for the workers

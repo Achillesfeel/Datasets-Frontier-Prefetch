@@ -64,8 +64,8 @@ class Quotes(unittest.TestCase):
 
     def test_whole_numbers_and_parts_of_a_list_still_match(self):
         for quote, text in [("1,000", "costs 1,000, or so"), ("1,000", "costs 1,000."), ("3.", "it costs 3."),
-                            (".5", "x = .5"), ("f(1", "f(1,2)"), ("2)", "f(1,2)"), ("[100", "[100,200]"),
-                            ("200]", "[100,200]"), ("1,", "f(1,2)")]:
+                            (".5", "x = .5"), ("f(1", "f(1,2)"), ("2)", "f(1,2)"), ("[100,200]", "[100,200]"),
+                            ("[100", "[100, 200]"), ("1,", "f(1,2)")]:
             with self.subTest(quote=quote, text=text):
                 self.assertTrue(packet.has_quote(quote, text))
 

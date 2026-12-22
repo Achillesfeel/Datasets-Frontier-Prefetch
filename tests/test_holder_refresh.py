@@ -84,7 +84,7 @@ class PruneTests(unittest.TestCase):
     def test_refresh_never_scans_skipped_folders(self):
         h = bare(self.root)
         reads = []
-        h._reindex = lambda rels: reads.extend(rels) or 0
+        h._reindex = lambda rels, *unread: reads.extend(rels) or 0
         scanned, real = [], os.scandir
 
         def spy(path):
@@ -110,7 +110,7 @@ class ConcurrentRefreshTests(unittest.TestCase):
     def setUp(self):
         self.h = bare(tempfile.gettempdir())
         self.reads = []
-        self.h._reindex = lambda rels: self.reads.extend(rels) or 0
+        self.h._reindex = lambda rels, *unread: self.reads.extend(rels) or 0
         self.entered, self.go, self.calls = threading.Event(), threading.Event(), [0]
 
         def walk(root, **kw):
@@ -207,7 +207,7 @@ class KeeperTests(unittest.TestCase):
                 refreshes[0] += 1
                 if refreshes[0] == 1:
                     raise RuntimeError("the card was reset")
-                h.last_refresh, h.refreshed_at = time.strftime("%Y-%m-%d %H:%M:%S"), time.monotonic()
+                h.last_refresh, h.refreshed_at, h.refreshed_wall = time.strftime("%Y-%m-%d %H:%M:%S"), time.monotonic(), time.time()
                 return {"changed_files": 0, "deleted_files": 0, "new_chunks": 0, "seconds": 0}
 
             def release_gpu(idle):

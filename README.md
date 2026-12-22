@@ -9,29 +9,36 @@
 
 Prefetch finds the code behind a question, keeps the original file names and line numbers, and packs the evidence for a person or an agent. When a project changes, check a quote against the file on disk. The local scripts can do this without a paid model call.
 
-[Try the search](#try-the-search) · [Keep a project in RAM](#keep-a-project-in-ram) · [Reproduce the numbers](benchmarks/README.md) · [Pair with Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents)
+[Install](#install-in-claude-code) · [Try the search](#try-the-search) · [Keep a project in RAM](#keep-a-project-in-ram) · [Reproduce the numbers](benchmarks/README.md) · [Pair with Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents)
 
 ## Try the search
 
-From the repo root with Python 3.10 or later, run the example question against Prefetch itself. Use `python3` where required.
+Get the code. You need Git and Python 3.10 or later.
+
+```sh
+git clone https://github.com/Achillesfeel/Datasets-Frontier-Prefetch.git
+cd Datasets-Frontier-Prefetch
+```
+
+From that folder, run the example question against Prefetch itself. If `python` is not found, type `python3` in its place in every command on this page.
 
 ```sh
 python -I -B skills/datasets-frontier-prefetch/scripts/meaning_packet.py --root skills/datasets-frontier-prefetch/scripts --report benchmarks/question.md --out-dir demo-packets --keywords-only --code-first --max-bytes 8000 --wide-bytes 24000
 ```
 
-Expect exit 0 and one row with `"ok": true` and `"method": "keywords"`. Open `demo-packets/question.md`. Look for the numbered code that handles a rate limit. If the small packet misses the implementation, try `demo-packets/wide/question.md`. Both come from the same search. The run reads local files, makes no model call and leaves nothing running.
+Expect exit 0 and one row with `"ok": true` and `"method": "keywords"`. Open `demo-packets/question.md`. The question in `benchmarks/question.md` is one plain sentence about rate limits, so look for the numbered code that handles one. For your own project, give its folder as `--root` and write your question in a Markdown file the same way. If the small packet misses the implementation, try `demo-packets/wide/question.md`. Both come from the same search. The run reads local files, makes no model call and leaves nothing running.
 
-## What changed in the benchmark
+## Benchmark
 
-These earlier measurements use the same fixed public source, twelve implementation questions and three runs per method. The current release adds batched searches and in-memory keyword reuse. A hit means the packet included a preselected file, line number and exact source line.
+Measured on version 1.9.0 and not run again since, so later speed-ups are not in it. Twelve questions about one fixed public project of 58 files, three runs per method. A hit means the packet included a preselected file, line number and exact source line.
 
 | Method | Median for 12 questions | Hits at 8 kB | Hits at 24 kB |
 |---|---:|---:|---:|
 | Keywords only | **0.15 s** | 9/12 | 11/12 |
 | Load the embedding model and index for each batch | 4.80 s | 9/12 | 11/12 |
-| Reuse the live RAM index | **1.215 s** | **10/12** | 11/12 |
+| Reuse the live RAM index | 1.215 s | **10/12** | 11/12 |
 
-The live lane took 5.53 seconds to open on the test machine. After that, repeated batches took **roughly a quarter of the cold search time**. Keywords were fastest for this small tree. Retrieval coverage does not tell you whether an answer is correct. [Method, hardware and raw results](benchmarks/README.md)
+On this small tree, keywords only was fastest: 0.15 s for 12 questions, with no model to install. The live RAM index took 5.53 s to open once on the test machine. After that, a batch took 1.215 s against 4.80 s when the model and index load each time. So it beats reloading from the second batch on. It found 10/12 lines at 8 kB against 9/12 for keywords, and the same 11/12 at 24 kB. A hit means the line was found, not that an answer is correct. [Method, hardware and raw results](benchmarks/README.md)
 
 ## Choose the shortest route
 
@@ -64,7 +71,13 @@ python -I -B skills/datasets-frontier-prefetch/scripts/lane.py close demo-lane
 
 Close a lane you own even if a search fails. Expect `"state": "closed"` and, for a held lane, `"holder_stopped": true`. Read `demo-lane/CLOSE.md`. The disk index remains for reuse. Keep it private because it contains source text. [Refresh, compare and close](skills/datasets-frontier-prefetch/references/live-directory.md)
 
-Search uses an index that can miss edits preserving both size and timestamp. Use `bridge.py confirm` to check the current file on disk, even after such an edit. Restart older holders to pick up this behaviour. [Limits](skills/datasets-frontier-prefetch/references/live-directory.md#limits)
+Search can miss an edit that keeps a file's size and time. To check a quote against the file on disk now, run this while the lane is open:
+
+```sh
+python -I -B skills/datasets-frontier-prefetch/scripts/bridge.py demo-lane/index confirm PATH LINE "the quoted words"
+```
+
+`CONFIRMED on that exact line` means the words are there. `NOT CONFIRMED` prints the lines that are. [Limits](skills/datasets-frontier-prefetch/references/live-directory.md#limits)
 
 ## Hand the work over
 
@@ -78,10 +91,14 @@ Prefetch never launches those readers. Review each packet before sharing it. Exc
 /plugin install datasets-frontier-prefetch --marketplace Achillesfeel/Datasets-Frontier-Prefetch
 ```
 
+This needs Claude Code 2.1.275 or later. On an older version, run `/plugin marketplace add Achillesfeel/Datasets-Frontier-Prefetch` and then `/plugin install datasets-frontier-prefetch@datasets-frontier-prefetch`.
+
+Then ask Claude a question about your code. Example: `Use the datasets-frontier-prefetch skill to find where a rate limit is handled.`
+
 Already using the earlier marketplace? Switch from the earlier `prefetch` plugin to `datasets-frontier-prefetch`. Keep only one enabled copy. The Python commands and job format are unchanged. Check the reported version in a fresh session. The active skill is `datasets-frontier-prefetch:datasets-frontier-prefetch`. You can also use the scripts directly from a checkout. This marketplace also lists `datasets-frontier-bare-agents`, so install that plugin from one marketplace only.
 
 ## Verify the release
 
 Run `python -m pytest -q tests` from the repo with pytest installed. The tests use local fixtures. Check the skip summary for platform and model requirements.
 
-**1.10.0** · [Skill](skills/datasets-frontier-prefetch/SKILL.md) · [Changelog](CHANGELOG.md) · [Earlier public source](https://github.com/Achillesfeel/prefetch/tree/aa5040fb8cb668f6bb3499e2491892052063fe65) · [MIT licence](LICENSE)
+**1.11.0** · [Skill](skills/datasets-frontier-prefetch/SKILL.md) · [Changelog](CHANGELOG.md) · [Earlier public source](https://github.com/Achillesfeel/prefetch/tree/aa5040fb8cb668f6bb3499e2491892052063fe65) · [MIT licence](LICENSE)

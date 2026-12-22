@@ -37,6 +37,7 @@ import re
 import sys
 import threading
 import time
+import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import folder_packet  # noqa: E402
@@ -58,7 +59,7 @@ DEFAULT_MODEL = Path.home() / ".cache" / "prefetch" / "bge-small-en-v1.5"
 # the small model plus the code model found the most (47 of 54 bugs, against 41 and 38 alone).
 MODEL_PLACES_ENV = "PREFETCH_MODEL_PLACES"   # more folders to look in, joined as PATH is (; on Windows, : elsewhere)
 MODEL_PLACES = (Path.home() / ".cache" / "prefetch",) + tuple(
-    Path(p) for p in os.environ.get(MODEL_PLACES_ENV, "").split(os.pathsep) if p.strip())
+    Path(os.path.expanduser(p)) for p in os.environ.get(MODEL_PLACES_ENV, "").split(os.pathsep) if p.strip())
 DEFAULT_MODELS = ((("bge-small-en-v1.5", "bge-small"), "cls"), (("jina-embeddings-v2-base-code", "jina-code"), "mean"))
 BUCKETS = (64, 128, 256, 512)             # a chunk is padded only to the next of these, not always to 512
 BATCH_REPORTS = 16                        # most reports in one request to a live holder
@@ -74,17 +75,28 @@ def implementation(rel):
             and not path.name.startswith("test_") and not path.stem.endswith(("_test", ".test", ".spec")))
 
 
-def chunks(root, code_first=False, skip=()):
+def chunks(root, code_first=False, skip=(), skip_files=()):
     """Pieces of every code and prose file in the project: (relative path, first line, last line, text). The files in
-    skip, as relative paths, and packets this script wrote are left out."""
+    skip, as relative paths, and packets this script wrote are left out. So are the files in skip_files, as paths:
+    the file system compares those, so another letter case or spelling of the same file does not matter."""
     texts = folder_packet.scan(root)[0]
     if code_first:
         texts = [(rel, n) for rel, n in texts if implementation(rel)]
+    same = set()
+    for p in skip_files:
+        with contextlib.suppress(OSError, ValueError):
+            st = os.stat(p)
+            if st.st_ino:                     # 0 where the file system gives no identity
+                same.add((st.st_dev, st.st_ino))
     out = []
     for rel, size in sorted(texts):
         if Path(rel).suffix.lower() not in CODE or size > MAX_FILE_BYTES or rel in skip:
             continue
         try:
+            if same:
+                st = os.stat(Path(root) / rel)
+                if (st.st_dev, st.st_ino) in same:
+                    continue
             text = code_packet.decode((Path(root) / rel).read_bytes())[0]
         except OSError:
             continue
@@ -140,6 +152,11 @@ HEADING = "## Code chosen for this report, most relevant first\n"
 SKIPS = 256                               # chunks render passes over for size before it stops looking for one that fits
 
 
+def encodable(text):
+    """text with each lone surrogate, as in a file name that is not UTF-8, replaced by ?, so it can be written."""
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
 def render(picked, limit, head="", query=""):
     """The chosen chunks in rank order, numbered, never over the byte limit. A chunk that does not fit is passed
     over and later, smaller ones fill the space left, still in rank order. Lines already in the packet are left
@@ -150,8 +167,8 @@ def render(picked, limit, head="", query=""):
         return ""
     blocks, skipped, shown, terms = [], 0, {}, None
     for rel, a, b, body in (run for chunk in picked for run in unseen(chunk, shown.get(chunk[0], ()))):
-        block = f"\n### {rel} lines {a}-{b}\n" + "\n".join(
-            f"{a + i:5}  {code_packet.clip(s)}" for i, s in enumerate(body.split("\n"))) + "\n"
+        block = encodable(f"\n### {rel} lines {a}-{b}\n" + "\n".join(
+            f"{a + i:5}  {code_packet.clip(s)}" for i, s in enumerate(body.split("\n"))) + "\n")
         cost = len(block.encode("utf-8"))
         if size + cost > limit:
             if not blocks:
@@ -162,8 +179,8 @@ def render(picked, limit, head="", query=""):
 
                 def short(width):
                     lo = min(max(centre - width // 2, 0), len(lines) - width)
-                    return f"\n### {rel} lines {a + lo}-{a + lo + width - 1}\n" + "\n".join(
-                        f"{a + i:5}  {code_packet.clip(lines[i])}" for i in range(lo, lo + width)) + "\n"
+                    return encodable(f"\n### {rel} lines {a + lo}-{a + lo + width - 1}\n" + "\n".join(
+                        f"{a + i:5}  {code_packet.clip(lines[i])}" for i in range(lo, lo + width)) + "\n")
                 # Every wider cut holds the centre line, so when that line alone does not fit none does.
                 if len(lines) > 1 and size + len(short(1).encode("utf-8")) <= limit:
                     return text + next(cut for cut in map(short, range(len(lines) - 1, 0, -1))
@@ -186,7 +203,7 @@ PARTS = re.compile(r"_|(?<=[a-z])(?=[A-Z])")
 
 def words(text):
     out = []
-    for w in WORD.findall(text):
+    for w in WORD.findall(unicodedata.normalize("NFC", text)):   # macOS lists file names decomposed
         if "_" not in w and w.islower():      # most words: nothing to split
             if len(w) > 2:
                 out.append(w)
@@ -340,7 +357,7 @@ def fuse(*orders, k=60, count=0):
 # ---- meaning (optional: numpy, onnxruntime, tokenizers and a model folder) -------------------------------------
 
 def model_dir(given=None):
-    d = Path(given or os.environ.get(MODEL_ENV) or DEFAULT_MODEL)
+    d = Path(os.path.expanduser(given or os.environ.get(MODEL_ENV) or DEFAULT_MODEL))
     onnx = next((p for p in (d / "onnx" / "model.onnx", d / "model.onnx") if p.is_file()), None)
     return (d, onnx) if onnx and (d / "tokenizer.json").is_file() else (d, None)
 
@@ -458,9 +475,10 @@ class Embedder:
         content, so a replaced model never gets the old one's vectors."""
         parts = [self.pool, self.device, self.batch, self.runtime, MAX_TOKENS, BUCKETS]
         for path in sorted({self.folder / "tokenizer.json", *self.onnx.parent.iterdir()}):
-            if not path.is_file() or path.name == CHOICE_FILE:
+            if not path.is_file() or path.name == CHOICE_FILE or path.name == ".DS_Store" or path.name.startswith("._"):
                 continue
-            if path.name == "tokenizer.json" or path.name.startswith(self.onnx.name):
+            name = path.name.lower()              # a file system that ignores case finds Model.onnx as model.onnx
+            if name == "tokenizer.json" or name.startswith(self.onnx.name.lower()):
                 digest = hashlib.sha256()
                 with open(path, "rb") as fh:
                     while block := fh.read(1 << 20):
@@ -477,7 +495,7 @@ def replace_file(tmp, path):
             os.replace(tmp, path)
             return
         except PermissionError:               # on Windows another run or a virus scanner may hold it for a moment
-            if not left:
+            if not left or os.name != "nt":      # anywhere else the refusal is permanent
                 raise
             time.sleep(0.05)
 
@@ -489,6 +507,7 @@ class VectorCache:
     A run that finds nothing makes the very call an uncached run makes, and one that finds everything gets those same
     vectors back. After an edit the new chunks go in a smaller call, where a card may round the last digits otherwise."""
     KEEP = 50_000                             # most vectors in a file, unless one project alone has more
+    STALE = 3600                              # seconds after which another run's temporary file counts as left behind
 
     def __init__(self, folder):
         self.folder, self.embedded, self.reused, self.unsaved = Path(folder), 0, 0, ""
@@ -523,7 +542,11 @@ class VectorCache:
         used = dict.fromkeys(keys)
         spare = [k for k in kept if k not in used]
         order = spare[max(0, len(spare) + len(used) - self.KEEP):] + list(used)
-        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        for old in path.parent.glob("*.tmp"):  # left by a run that was killed, which runs no finally
+            with contextlib.suppress(OSError):
+                if re.fullmatch(r"[0-9a-f]{32}\.[0-9]+(\.[0-9a-f]{16})?\.tmp", old.name) and time.time() - old.stat().st_mtime > self.STALE:
+                    old.unlink()
+        tmp = path.with_suffix(f".{os.getpid()}.{os.urandom(8).hex()}.tmp")   # a PID repeats across containers and hosts
         try:
             with open(tmp, "wb") as fh:
                 np.savez(fh, keys=np.frombuffer(b"".join(order), np.uint8).reshape(-1, 16),
@@ -561,49 +584,64 @@ def quiet():
 
 def time_device(given, device, pool):
     """Chunks a second on one device, or None when the device cannot run the model."""
-    sample = ["def example(value):\n    return value + 1\n" * 12] * PROBE_BATCH
+    # Enough rows to fill every card call in any bucket, so each device is timed on the same rows it is credited with.
+    sample = ["def example(value):\n    return value + 1\n" * 12] * (budget_for(PROBE_BATCH) // BUCKETS[0])
     try:
         with quiet():
             e = Embedder(given, device, PROBE_BATCH, pool)
             if e.fell_back:
                 return None
             e.embed(sample)                   # load and compile
-            t = time.time()
+            t = time.perf_counter()               # time.time() steps about 15.6 ms on Windows before Python 3.13
             e.embed(sample)
-        return round(PROBE_BATCH / max(time.time() - t, 1e-6), 1)
+        return round(len(sample) / max(time.perf_counter() - t, 1e-6), 1)
     except Exception:                         # no such device, or a model the device cannot run
         return None
+
+
+def choice_files(given):
+    """Where the device choice is kept: beside the model, and for a model folder that cannot be written, per user."""
+    d = model_dir(given)[0]
+    name = hashlib.blake2b(os.path.abspath(d).encode("utf-8", "surrogatepass"), digest_size=10).hexdigest()
+    try:
+        return d / CHOICE_FILE, Path.home() / ".cache" / "prefetch" / "devices" / f"{name}-{CHOICE_FILE}"
+    except RuntimeError:                      # no home folder: beside the model or nowhere
+        return (d / CHOICE_FILE,)
 
 
 def fastest(given, pool, fresh=False):
     """(device name, {device: chunks a second}) over every device that works. A laptop often lists its built-in
     graphics chip before its real card, so the choice is made by timing, not by order. The answer is kept beside
-    the model, so only the first run pays for the timing; --probe times again."""
+    the model, or per user when the model folder cannot be written, so only the first run pays for the timing;
+    --probe times again."""
     import onnxruntime as ort
-    keep = model_dir(given)[0] / CHOICE_FILE
-    if not fresh:
+    keeps = choice_files(given)
+    for keep in () if fresh else reversed(keeps):     # the user's own file first: it exists only where the shared one could not be written
         try:
             saved = json.loads(keep.read_text(encoding="utf-8"))
             if isinstance(saved, dict) and saved.get("runtime") == ort.__version__ and saved.get("fastest") in devices():
                 return saved["fastest"], saved.get("chunks_per_second", {})
         except (OSError, ValueError):
             pass
-    speeds, cards_over = {}, False
+    speeds = {}
     for d in devices():
-        if d.startswith("dml:") and cards_over:
-            continue
-        s = time_device(given, d, pool)
-        if s is None:
-            cards_over = cards_over or d.startswith("dml:")   # graphics devices are numbered without gaps
-        else:
+        s = time_device(given, d, pool)   # None is also a chip that cannot run the model, so the ones after it are still timed
+        if s is not None:
             speeds[d] = s
     if not speeds:                            # not even the processor: no choice to keep, so the next run times again
         return "cpu", speeds
     best = max(speeds, key=speeds.get)
-    try:
-        keep.write_text(json.dumps({"runtime": ort.__version__, "fastest": best, "chunks_per_second": speeds}), encoding="utf-8")
-    except OSError:
-        pass
+    for keep in keeps:
+        try:
+            if keep is not keeps[0]:
+                keep.parent.mkdir(parents=True, exist_ok=True)
+            keep.write_text(json.dumps({"runtime": ort.__version__, "fastest": best, "chunks_per_second": speeds}), encoding="utf-8")
+            for old in keeps[keeps.index(keep) + 1:]:
+                with contextlib.suppress(OSError):
+                    old.unlink()              # it would be read first and hide this newer choice
+            break
+        except OSError:                       # a model folder this user cannot write: keep it per user instead
+            pass
     return best, speeds
 
 
@@ -613,7 +651,11 @@ def rank(kw, text, vecs, queries, count):
     """vecs and queries: for each model, the vectors of the chunks and of the report."""
     if not vecs:
         return kw.order(text)
-    meaning = [sorted(range(count), key=lambda i: (-float(v[i] @ q), i)) for v, q in zip(vecs, queries)]
+    meaning = []
+    for v, q in zip(vecs, queries):
+        # one product per model, not one row and one product per chunk, unless the rows came as a plain list
+        scores = [float(x @ q) for x in v] if isinstance(v, list) else (v @ q).tolist()
+        meaning.append(sorted(range(count), key=lambda i: (-scores[i], i)))
     return fuse(kw.order(text, matched=True), *meaning, count=count)
 
 
@@ -644,9 +686,23 @@ def write_packets(first, text, selected, count, max_bytes, wide_bytes):
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_name(f"packet.{os.getpid()}.tmp")
             ready.append((tmp, path))
-            tmp.write_text(body, encoding="utf-8", newline="\n")
-        for tmp, path in reversed(ready):     # the main packet last, so a failed row leaves no new one
-            replace_file(tmp, path)
+            with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(body)
+        done = []
+        try:
+            for tmp, path in reversed(ready):     # the main packet last, so a failed row leaves no new one
+                old = path.read_bytes() if path.exists() else None
+                replace_file(tmp, path)
+                done.append((tmp, path, old))
+        except BaseException:                     # nor a new wide packet beside the old main one: put those back
+            for tmp, path, old in done:
+                with contextlib.suppress(OSError):
+                    if old is None:
+                        path.unlink()
+                    else:
+                        tmp.write_bytes(old)
+                        replace_file(tmp, path)
+            raise
     finally:
         for tmp, _ in ready:
             with contextlib.suppress(OSError):
@@ -655,12 +711,25 @@ def write_packets(first, text, selected, count, max_bytes, wide_bytes):
             "chunks_in_project": count}
 
 
+def drop_stale(rows, out_dir):
+    """Remove the packets an earlier run left for the reports that failed in this one, so nothing reads an old packet
+    as the current one. A file that is not a meaning packet is left alone."""
+    for row in rows:
+        if row["ok"]:
+            continue
+        for path in (out_dir / row["report"], out_dir / "wide" / row["report"]):
+            with contextlib.suppress(OSError):
+                if path.is_file() and code_packet.is_packet(path, MARKER):
+                    path.unlink()
+
+
 def build_all(root, reports, out_dir, max_bytes, wide_bytes, embedders=None, note="", code_first=False, cache=None):
     """embedders: none, one, or several models; each adds one ranking to the merge. The project is embedded when the
     first report that can get a packet needs it, or never. cache: a VectorCache of earlier runs' vectors. A model that
     fails while it runs is left out from then on, with a note, as one that does not load is."""
     top = Path(root).resolve()
-    cs = chunks(root, code_first, {p.relative_to(top).as_posix() for p in (Path(r).resolve() for r in reports) if p.is_relative_to(top)})
+    cs = chunks(root, code_first, {p.relative_to(top).as_posix() for p in (Path(r).resolve() for r in reports) if p.is_relative_to(top)},
+                reports)
     docs = [as_doc(c) for c in cs]
     kw = Keywords(docs, tokens=code_words if code_first else words)
     embedders = [] if not embedders or not docs else list(embedders) if isinstance(embedders, (list, tuple)) else [embedders]
@@ -724,6 +793,7 @@ def build_all(root, reports, out_dir, max_bytes, wide_bytes, embedders=None, not
             rows.append(row | write_packets(out_dir / report.name, text, selected, len(cs), max_bytes, wide_bytes))
         except (OSError, ValueError) as exc:
             rows.append(row | {"error": str(exc)})
+    drop_stale(rows, out_dir)
     if cache:
         for row in rows:
             row["vectors"] = {"embedded": cache.embedded, "reused": cache.reused}
@@ -802,7 +872,11 @@ def build_live(root, live_index, reports, out_dir, max_bytes, wide_bytes, code_f
         held_root, card = Path(live["root"]), live.get("card")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         raise ValueError("the index is not live: no usable LIVE.json") from None
-    if held_root != bound:
+    try:                                                   # the file system compares, so another spelling of the folder passes
+        same = held_root == bound or held_root.samefile(bound)
+    except (OSError, ValueError):
+        same = False
+    if not same:
         raise ValueError("the live holder belongs to another root")
     fresh = ask_holder(live_index, "/refresh", {})
     if fresh.get("already_refreshing"):
@@ -811,7 +885,16 @@ def build_live(root, live_index, reports, out_dir, max_bytes, wide_bytes, code_f
         raise ValueError("the holder's answer is broken: no refresh result")
     most = fresh.get("batch_reports")                      # an older holder does not send it: one report a request
     most = min(most, BATCH_REPORTS) if type(most) is int and most > 0 else 1
-    options = {"max_bytes": max(max_bytes, wide_bytes), "code_first": code_first}
+    # The holder has indexed the reports inside the root. Their chunks are dropped below, as build_all skips them,
+    # so ask for the room they could have taken.
+    top = Path(root).resolve()
+    own = {p.relative_to(top).as_posix() for p in (Path(r).resolve() for r in reports) if p.is_relative_to(top)}
+    spare = 0
+    for rel in own:
+        with contextlib.suppress(OSError):
+            spare += sum(len(body.encode("utf-8", "replace")) + 8 * (b - a + 1) + len(rel.encode("utf-8")) + 40
+                         for a, b, body, _ in file_chunks(code_packet.decode((top / rel).read_bytes())[0]))
+    options = {"max_bytes": max(max_bytes, wide_bytes) + min(spare, BATCH_BYTES), "code_first": code_first}
     rows, batching = [], most > 1
     for batch in live_batches(reports, most):
         waiting, answers = [text for _, text in batch if isinstance(text, str)], []
@@ -826,6 +909,7 @@ def build_live(root, live_index, reports, out_dir, max_bytes, wide_bytes, code_f
                 waiting.pop(0)
                 out = answers.pop(0) if answers else ask_holder(live_index, "/chunks", {"report": text, **options})
                 cs, searched = live_chunks(out)
+                cs = [c for c in cs if c[0] not in own]
                 if not cs:
                     raise ValueError("no implementation files, retry without --code-first" if code_first
                                      else "the project has no code or prose files")
@@ -833,6 +917,7 @@ def build_live(root, live_index, reports, out_dir, max_bytes, wide_bytes, code_f
                 rows.append(row | write_packets(out_dir / report.name, text, cs, searched, max_bytes, wide_bytes))
             except (OSError, ValueError) as exc:
                 rows.append(row | {"error": str(exc)})
+    drop_stale(rows, out_dir)
     return rows
 
 
@@ -857,6 +942,10 @@ def probe(given, pool, use=None):
         out["method"] = "keywords"
         out["to_enable_meaning"] = "pip install numpy onnxruntime-directml tokenizers (Windows, any graphics card) or onnxruntime-gpu " \
                                    "(NVIDIA with CUDA), then put an ONNX embedding model with its tokenizer.json in the model folder."
+        if sys.platform != "win32":           # onnxruntime-directml has wheels for Windows only
+            out["to_enable_meaning"] = "python3 -m pip install numpy onnxruntime tokenizers (runs on the processor), or onnxruntime-gpu in " \
+                                       "place of onnxruntime (Linux, NVIDIA with CUDA), in a virtual environment when the system Python " \
+                                       "refuses pip, then put an ONNX embedding model with its tokenizer.json in the model folder."
         return out
     best, speeds = fastest(given, pool, fresh=True)
     out |= {"method": "keywords+meaning", "chunks_per_second": speeds, "fastest": best}
@@ -939,7 +1028,11 @@ def main(argv=None):
         if lacking:                           # this model is left out; any other still runs
             lacked.append(lacking)
             continue
-        device = fastest(given, pool)[0] if a.device == "auto" else a.device
+        try:
+            device = fastest(given, pool)[0] if a.device == "auto" else a.device
+        except Exception as exc:              # the runtime is installed but does not load: any other model or keywords still run
+            notes.append(f"a model did not load: {type(exc).__name__}")
+            continue
         if device.startswith("dml:") and sys.platform != "win32":
             fallback = "cuda" if "cuda" in devices() else "cpu"
             notes.append(f"{device} works only on Windows. Using {fallback}.")

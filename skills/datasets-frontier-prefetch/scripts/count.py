@@ -4,9 +4,10 @@
   count.py report INDEX [--depth 2] [--top 40]
 
 Use a separate index for each resolved root. Older unlabelled tables can still be reported.
-  1. Count paths, sizes and modification times. Skip links, junctions, inaccessible entries and
-     names containing line breaks. Count secret-looking files without opening them.
-  2. Hash non-empty, non-secret files whose size is shared with another eligible file.
+  1. Count paths, sizes and modification times. Skip links, junctions, inaccessible entries, names
+     containing line breaks and Linux system folders. Count secret-looking files without opening them.
+  2. Hash non-empty, non-secret files whose size is shared with another eligible file. An online-only
+     cloud file is counted and never opened, because a read downloads it.
      A repeat build reuses hashes for paths with the same size and modification time.
 No known copy does not prove uniqueness. Check the files before deleting anything.
 
@@ -28,14 +29,36 @@ import re
 import stat
 import sys
 import time
+import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import packet as code_packet  # noqa: E402  (the secret-name rules)
 
 BLOCK = 1 << 20
+SF_DATALESS = 0x40000000                           # macOS st_flags: the content is in iCloud, a read downloads it
+CLOUD_ATTRIBUTES = 0x400000 | 0x40000 | 0x1000     # Windows: recall on data access, recall on open, offline (OneDrive, Dropbox)
+# Kernel tables that look like files: /proc/kcore alone reports about 140 TB.
+SYSTEM_FOLDERS = frozenset(("/proc", "/sys")) if sys.platform.startswith("linux") else frozenset()
 COUNT_TABLES = ("files.tsv", "files.tsv.tmp", "hashes.tsv", "report.json")
 LINE_BREAK = re.compile(r"[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 NEEDS_ESCAPE = re.compile(r"[\t\ud800-\udfff]")
+
+
+def disk_spelling(path):
+    """A resolved folder as its parents list it. Windows does this in resolve(). macOS keeps the letters that were typed, so
+    one folder typed in another case or Unicode form would get another digest."""
+    fold = lambda s: unicodedata.normalize("NFC", s).casefold()
+    at = Path(path.anchor)
+    for part in path.parts[1:]:
+        try:
+            names = os.listdir(at)
+        except OSError:
+            names = [part]                         # a folder this user cannot list: its name stays as typed
+        if part not in names:
+            same = [n for n in names if fold(n) == fold(part)]
+            part = same[0] if len(same) == 1 else part
+        at = at / part
+    return at
 
 
 def bind_root(root, index, legacy_names=COUNT_TABLES, *, create=True):
@@ -47,27 +70,47 @@ def bind_root(root, index, legacy_names=COUNT_TABLES, *, create=True):
     root = Path(root).resolve()
     if not root.is_dir():
         raise ValueError("ROOT is not a folder")
+    typed, root = root, disk_spelling(root)
     out = Path(index)
     marker = out / "ROOT.sha256"
     digest = hashlib.sha256(os.fsencode(root)).hexdigest().encode("ascii") + b"\n"
     if marker.is_symlink() or os.path.lexists(marker) and not marker.is_file():
         raise ValueError("invalid root marker; use a new index")
     if marker.is_file():
-        if marker.read_bytes() != digest:
+        # An index made before 1.11.0 holds the digest of the path as it was typed.
+        if marker.read_bytes() not in (digest, hashlib.sha256(os.fsencode(typed)).hexdigest().encode("ascii") + b"\n"):
             raise ValueError("index belongs to another root (different folder) or its marker is invalid; use a new index")
     else:
         if not create or any(any(out.glob(pattern)) for pattern in legacy_names):
             raise ValueError("index has no root label; keep it for reporting and use a new index")
         out.mkdir(parents=True, exist_ok=True)
-        with marker.open("xb") as fh:
-            fh.write(digest)
+        temp = out / f"ROOT.sha256.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+        try:
+            with temp.open("xb") as fh:
+                fh.write(digest)
+            try:
+                os.link(temp, marker)              # appears complete or not at all, and never replaces a marker
+            except FileExistsError:                # another first build won the race: accept its marker if it is ours
+                if marker.read_bytes() != digest:
+                    raise ValueError("index belongs to another root (different folder) or its marker is invalid; use a new index") from None
+            except (OSError, NotImplementedError):
+                with marker.open("xb") as fh:      # a file system without hard links: write as before
+                    fh.write(digest)
+        finally:
+            with contextlib.suppress(OSError):
+                temp.unlink()
     return root
 
 
 @contextlib.contextmanager
 def only_build(out):
     """Refuse a second build on the same index. The system drops the lock when the process ends, even after a kill."""
-    with (out / "ROOT.sha256").open("rb", buffering=0) as fh:
+    marker = out / "ROOT.sha256"
+    try:
+        fh = marker.open("rb" if os.name == "nt" else "r+b", buffering=0)   # NFS needs write access for an exclusive lock
+    except OSError:
+        fh = marker.open("rb", buffering=0)        # a read-only marker: lock as before
+    with fh:
         try:
             if os.name == "nt":
                 import msvcrt
@@ -100,11 +143,19 @@ def is_junction(entry):
     return os.name == "nt" and entry.stat(follow_symlinks=False).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
 
 
-def walk(root, *, skipped=None, prune=None):
+def online_only(info, path=""):
+    """True for a cloud placeholder: its size is known, but its content is not on this computer and a read downloads it."""
+    return bool(getattr(info, "st_flags", 0) & SF_DATALESS or getattr(info, "st_file_attributes", 0) & CLOUD_ATTRIBUTES)
+
+
+def walk(root, *, skipped=None, prune=None, away=None):
     """Every file under root: (relative path, size, modified time, secret?). Opens nothing, follows no link.
-    A folder whose name is in prune (exact match) is not entered; without prune every folder is walked."""
-    out, stack, secret_dirs = [], [("", False)], code_packet.SECRET_FOLDERS
+    A folder whose name is in prune (exact match) is not entered; without prune every folder is walked.
+    The paths of online-only files are added to away. Linux system folders are entered only when one is root itself."""
+    out, secret_dirs = [], code_packet.SECRET_FOLDERS
+    stack = [("", any(p.lower() in secret_dirs for p in Path(os.path.realpath(root)).parts))]
     prune = prune or ()
+    base = os.path.realpath(root) if SYSTEM_FOLDERS else ""
     if skipped is None:
         skipped = Counter()
     while stack:
@@ -126,9 +177,14 @@ def walk(root, *, skipped=None, prune=None):
                 if e.is_dir(follow_symlinks=False):
                     if e.name in prune:
                         continue
+                    if SYSTEM_FOLDERS and os.path.join(base, *r.split("/")) in SYSTEM_FOLDERS:
+                        skipped["system folders"] += 1
+                        continue
                     stack.append((r, hidden or e.name.lower() in secret_dirs))
                 elif e.is_file(follow_symlinks=False):
                     st = e.stat(follow_symlinks=False)
+                    if away is not None and online_only(st, r):
+                        away.add(r)
                     out.append((r, st.st_size, st.st_mtime_ns, hidden or code_packet.looks_secret(e.name)))
             except OSError:
                 skipped["inaccessible"] += 1
@@ -139,6 +195,8 @@ def walk(root, *, skipped=None, prune=None):
 def file_hash(path):
     h = hashlib.blake2b(digest_size=16)
     try:
+        if online_only(os.lstat(path), path):
+            return None                            # sent to the cloud since the walk: never opened, stays pending like an unreadable file
         with open(path, "rb") as f:
             while True:
                 b = f.read(BLOCK)
@@ -150,7 +208,7 @@ def file_hash(path):
     return h.hexdigest()
 
 
-def tune(sample, hash_part):
+def tune(sample, hash_part, raw=None):
     """Files a second with 1, 4, 8 and 16 readers, each on every fourth file so all see the same mix of sizes.
     hash_part(pool, part, threads) hashes and saves part, and returns False when the run was told to stop."""
     out = {}
@@ -162,30 +220,45 @@ def tune(sample, hash_part):
                 break
         dt = time.perf_counter() - t
         out[threads] = (round(len(part) / dt), round(sum(r[1] for r in part) / 1e6 / dt, 1))
+        if raw is not None:
+            raw[threads] = len(part) / dt              # unrounded files/s, for ranking
     return out
 
 
 def read_hashes(path):
     hashes = {}
     if path.is_file():
-        with path.open(encoding="utf-8") as fh:
+        with path.open(encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 parts = line.rstrip("\n").split("\t", 3)
-                if len(parts) == 4:
-                    hashes[decode_path(parts[3])] = (int(parts[0]), int(parts[1]), parts[2])
+                if len(parts) == 4 and line.endswith("\n"):    # no line end: a write cut short, not a record
+                    try:
+                        hashes[decode_path(parts[3])] = (int(parts[0]), int(parts[1]), parts[2])
+                    except ValueError:
+                        continue
     return hashes
+
+
+def ends_mid_line(path):
+    """True when the last write to a table was cut short, for example by a kill, and left no line end."""
+    try:
+        with path.open("rb") as fh:
+            return fh.seek(0, os.SEEK_END) > 0 and fh.seek(-1, os.SEEK_END) >= 0 and fh.read(1) != b"\n"
+    except OSError:
+        return False
 
 
 def build(a):
     root, out = bind_root(a.root, a.index), Path(a.index)
-    with only_build(out):
+    with only_build(out):                       # the lock first: a build that is refused must not clear the STOP meant for the running one
+        (out / "STOP").unlink(missing_ok=True)  # left from an earlier stop; one that appears from here on is honoured
         build_tables(a, root, out)
 
 
 def build_tables(a, root, out):
     t = time.perf_counter()
-    skipped = Counter()
-    files = walk(root, skipped=skipped)
+    skipped, away = Counter(), set()
+    files = walk(root, skipped=skipped, away=away)
     count_s = time.perf_counter() - t
     total = sum(f[1] for f in files)
     print(f"count: {len(files):,} files, {total / 1e9:.2f} GB in {count_s:.0f}s ({len(files) / max(count_s, 1e-6):,.0f} files/s, nothing opened)", flush=True)
@@ -197,19 +270,32 @@ def build_tables(a, root, out):
     os.replace(out / "files.tsv.tmp", out / "files.tsv")
     hp = out / "hashes.tsv"
     done = read_hashes(hp)
+    current = {f[0]: (f[1], f[2]) for f in files}
+    # Drop lines for changed or missing paths. When a folder could not be listed, a path not seen may still be there.
+    away_now = bool(skipped["inaccessible"])
+    done = {r: h for r, h in done.items() if current.get(r, h[:2] if away_now else None) == h[:2]}
+    with open(out / "hashes.tsv.tmp", "w", encoding="utf-8", newline="\n") as fh:
+        for r, (s, m, h) in done.items():
+            fh.write(f"{s}\t{m}\t{h}\t{encode_path(r)}\n")
+    os.replace(out / "hashes.tsv.tmp", hp)
     sizes = Counter(f[1] for f in files if f[1] > 0 and not f[3])
     todo = [f for f in files if f[1] > 0 and not f[3] and sizes[f[1]] > 1 and done.get(f[0], (None, None))[:2] != (f[1], f[2])]
+    cloud = [f for f in todo if f[0] in away]      # possible copies, but reading them would download them
+    todo = [f for f in todo if f[0] not in away]
     alone = sum(1 for f in files if f[1] > 0 and not f[3] and sizes[f[1]] == 1)
-    reused = sum(sizes.values()) - alone - len(todo)
+    reused = sum(sizes.values()) - alone - len(todo) - len(cloud)
     print(f"hash: {alone:,} files have no size match among eligible files | {reused:,} already hashed | to do {len(todo):,} "
           f"({sum(f[1] for f in todo) / 1e9:.2f} GB) | secrets counted, never opened: {sum(1 for f in files if f[3]):,}", flush=True)
+    if cloud:
+        print(f"online only, never opened: {len(cloud):,} ({sum(f[1] for f in cloud) / 1e9:.2f} GB) that match another file's size. "
+              "Copies among them stay unchecked. To check them, keep them on this device and build again.", flush=True)
     t0 = last = time.perf_counter()
-    n = nbytes = look = 0
+    n = nbytes = look = unreadable = 0
     deadline = t0 + a.seconds if a.seconds else None
     why = "finished"
 
     def read(f):
-        """The hash of one file, or None once the time is up or STOP exists (looked for twice a second)."""
+        """The hash of one file, '' when it cannot be read, or None once the time is up or STOP exists (looked for twice a second)."""
         nonlocal why, look
         now = time.perf_counter()
         if why == "finished" and deadline and now > deadline:
@@ -218,7 +304,9 @@ def build_tables(a, root, out):
             look = now + 0.5
             if (out / "STOP").exists():
                 why = "stopped by the STOP file"
-        return file_hash(os.path.join(root, f[0])) if why == "finished" else None
+        if why != "finished":
+            return None
+        return file_hash(os.path.join(root, f[0])) or ""
 
     def meter(threads):
         nonlocal last
@@ -227,33 +315,40 @@ def build_tables(a, root, out):
         print(f"{dt:6.0f}s hashed {n:,}/{len(todo):,} | {nbytes / 1e6:,.0f} MB | {n / dt:,.0f} files/s, {nbytes / 1e6 / dt:,.1f} MB/s | {threads} readers", flush=True)
 
     def hash_part(pool, part, threads):
-        nonlocal n, nbytes
+        nonlocal n, nbytes, unreadable
         for f, h in zip(part, pool.map(read, part)):
             if h:
                 fh.write(f"{f[1]}\t{f[2]}\t{h}\t{encode_path(f[0])}\n")
                 n += 1
                 nbytes += f[1]
+            elif h is not None:
+                unreadable += 1
             if a.meter > 0 and time.perf_counter() - last >= a.meter:
                 meter(threads)
         fh.flush()
         return why == "finished"
 
+    torn = ends_mid_line(hp)
     with open(hp, "a", encoding="utf-8", newline="\n") as fh:
+        if torn:
+            fh.write("\t\n")                       # end the cut line; the tab keeps its part path from naming a real file
         threads, tuned = 8 if a.threads == "auto" else int(a.threads), 0
         if a.threads == "auto" and len(todo) >= 2000:
-            speeds, tuned = tune(todo[:2000], hash_part), 2000
+            raw = {}
+            speeds, tuned = tune(todo[:2000], hash_part, raw), 2000
             if why == "finished":
-                threads = max(speeds, key=lambda k: speeds[k][0])
+                threads = max(speeds, key=lambda k: raw[k])
                 print(f"tuning (files/s, MB/s) by readers: {speeds} -> {threads} readers", flush=True)
         with ThreadPoolExecutor(threads) as pool:
             for start in range(tuned, len(todo), 2000):
                 if why != "finished" or not hash_part(pool, todo[start:start + 2000], threads):
                     break
-                if time.perf_counter() - last >= a.meter:
+                if a.meter > 0 and time.perf_counter() - last >= a.meter:
                     meter(threads)
     dt = time.perf_counter() - t0
     print(f"{why} | hashed {n:,} files, {nbytes / 1e9:.2f} GB in {dt:.0f}s ({n / max(dt, 1e-6):,.0f} files/s, {nbytes / 1e6 / max(dt, 1e-6):,.1f} MB/s)"
-          f" | pending hashes: {len(todo) - n:,}", flush=True)
+          f" | pending hashes: {len(todo) - n:,}"
+          + (f" | unreadable: {unreadable:,} (could not be opened or read)" if unreadable else ""), flush=True)
 
 
 def load(index):
@@ -285,12 +380,12 @@ def report(a):
           f"({dup_bytes / max(total, 1):.0%} of the space) | still to hash: {waiting:,}")
     print(f"Unchecked files: {len(files) - len(key):,}. These can include secret names, empty files, "
           f"files without an eligible size match and pending hashes ({waiting:,}).")
-    print("The walk excludes links, inaccessible entries and names with line breaks. "
+    print("The walk excludes links, inaccessible entries, names with line breaks and Linux system folders (/proc, /sys). "
           "No known copy does not prove uniqueness.")
     if waiting:
         print(f"unverified: {waiting:,} files still need a hash.")
-    def top(path):
-        return "/".join(path.split("/")[:a.depth])
+    def top(path):                             # the folder that holds the file, cut to --depth; "." for the root itself
+        return "/".join(path.split("/")[:-1][:a.depth]) or "."
     spread = {k: len({top(o) for o in v}) > 1 for k, v in groups.items()}   # hash -> copies in more than one folder?
     stat = defaultdict(lambda: [0, 0, 0, 0, 0, 0])   # files, bytes, files with a copy outside, bytes of those, files copied only inside, bytes
     for r, s, m, sec in files:

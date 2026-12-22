@@ -4,6 +4,7 @@ A file whose `if __name__ == "__main__": unittest.main()` block sits above a tes
 exits before that class is defined, so a direct run reports OK on a fraction of its tests.
 """
 import importlib.util, re, subprocess, sys, unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -20,9 +21,10 @@ class DirectRunTests(unittest.TestCase):
     def test_reveals_bug_direct_run_skips_tests_defined_after_the_main_block(self):
         files = sorted(p for p in HERE.glob("test_*.py") if p.name != Path(__file__).name)
         self.assertTrue(files)
-        for path in files:
+        with ThreadPoolExecutor(8) as pool:        # one Python start for each file: minutes when done one by one
+            runs = list(pool.map(lambda path: subprocess.run([sys.executable, str(path)], capture_output=True, text=True, timeout=300), files))
+        for path, run in zip(files, runs):
             with self.subTest(file=path.name):
-                run = subprocess.run([sys.executable, str(path)], capture_output=True, text=True, timeout=120)
                 self.assertEqual(run.returncode, 0, run.stderr[-500:])
                 ran = re.search(r"^Ran (\d+) tests? in ", run.stderr, re.M)
                 self.assertIsNotNone(ran, run.stderr[-500:])

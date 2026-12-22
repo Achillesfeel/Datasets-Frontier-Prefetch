@@ -26,7 +26,7 @@ def read(folder, name):
     path = folder / name
     if (Path(name).name != name or not path.is_file() or path.is_symlink()
             or not path.resolve().is_relative_to(folder.resolve()) or packet.looks_secret(name)):
-        raise ValueError("invalid or missing input file")
+        raise ValueError(f"invalid or missing input file: {path}")
     return path.read_text(encoding="utf8")
 
 
@@ -84,14 +84,18 @@ def load_manifest(raw):
 
 def pack(args):
     source = args.source
-    names = sorted(p.name for p in source.glob("*.md"))
+    names = sorted(p.name for p in source.glob("*")
+                   if p.name.lower().endswith(".md") and not p.name.startswith("._"))
     if args.retry:
         names = [row["packet"] for row in load_retry(args.retry) if row["status"] == "needs_context"]
     if len(set(names)) != len(names) or not names:
         raise ValueError("need at least one distinct packet, no duplicates")
     tasks = []
     for i, name in enumerate(names, 1):
-        body = read(source, name)
+        try:
+            body = read(source, name)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"cannot read packet {name} ({exc})") from None
         if not body.startswith(meaning_packet.MARKER + "\n") or "\n### " not in body:
             raise ValueError(f"{name} is not a numbered meaning packet")
         tasks.append(({"id": i, "packet": name, "sha256": digest(body)}, f"QUESTION {i}\n{body}"))
@@ -106,7 +110,7 @@ def pack(args):
         text = "\n\n".join(t for _, t in group)
         bound = digest(STEPS + "\n\n" + text)
         groups[stem] = [{**info, "batch_sha256": bound} for info, _ in group]
-        (out / "in" / (stem + ".md")).write_text(text, encoding="utf8", newline="\n")
+        (out / "in" / (stem + ".md")).write_bytes(text.encode("utf8"))
     (out / "manifest.json").write_text(json.dumps(groups, indent=1), encoding="utf8")
     (out / "in" / ".prefetch-array").write_text("Use generated steps without --contract.\n", encoding="utf8")
     return {"questions": len(tasks), "packets": len(groups), "job": str(out)}, 0
@@ -117,7 +121,7 @@ COMMENT = ("//", "/*", '"""', "'''")
 # Languages where a leading # starts a comment. Elsewhere it is code: #include, #if, Rust #[attributes].
 HASH_COMMENT = frozenset((".py", ".pyi", ".pyw", ".sh", ".bash", ".zsh", ".rb", ".pl", ".pm", ".r", ".ps1", ".psm1", ".yml", ".yaml",
                           ".toml", ".cfg", ".ini", ".conf", ".mk", ".cmake", ".tcl", ".ex", ".exs", ".jl", ".nim", ".gd", ".tf"))
-LINE_COMMENT = {".sql": "--", ".lua": "--", ".hs": "--", ".clj": ";", ".erl": "%"}
+LINE_COMMENT = {".sql": "--", ".lua": "--", ".hs": "--", ".clj": ";", ".erl": "%", ".vue": "<!--", ".svelte": "<!--", ".html": "<!--"}
 BLOCK_COMMENT = frozenset((".c", ".cc", ".cjs", ".cpp", ".cs", ".css", ".cxx", ".dart", ".go", ".gradle", ".h", ".hh", ".hpp", ".java",
                            ".js", ".jsx", ".kt", ".kts", ".less", ".m", ".mjs", ".mm", ".php", ".proto", ".rs", ".scala", ".scss",
                            ".sql", ".svelte", ".swift", ".tf", ".ts", ".tsx", ".vue"))
@@ -166,39 +170,76 @@ def in_block(lines, line):
     return False
 
 
+def in_markup_comment(lines, line):
+    """True for a line that is wholly inside <!-- -->, on one line or several. Code after the --> is code."""
+    text = lines[line-1]
+    if text.lstrip().startswith("<!--"):
+        return not text.partition("-->")[2].strip()
+    if text.partition("-->")[2].strip():
+        return False
+    for earlier in reversed(lines[:line-1]):
+        if "-->" in earlier:
+            return False
+        if earlier.lstrip().startswith("<!--"):
+            return True
+    return False
+
+
 def comment(rel, quote, lines=(), line=1):
     """True for a comment or docstring line. The file's lines show whether it sits inside a longer one."""
     text, kind = quote.strip(), Path(rel).suffix.lower()
-    if text.startswith("#") and kind in HASH_COMMENT:
+    # PHP: # starts a comment, but #[ opens a PHP 8 attribute, which is code.
+    if text.startswith("#") and (kind in HASH_COMMENT or kind == ".php" and not text.startswith("#[")):
         return not (line == 1 and text.startswith("#!"))    # a shebang is code
-    return bool(text.startswith(COMMENT) or kind in LINE_COMMENT and text.startswith(LINE_COMMENT[kind])
+    if LINE_COMMENT.get(kind) == "<!--" and in_markup_comment(lines or [text], line if lines else 1):
+        return True
+    return bool(text.startswith(COMMENT) or kind in LINE_COMMENT and LINE_COMMENT[kind] != "<!--" and text.startswith(LINE_COMMENT[kind])
             or lines and kind in BLOCK_COMMENT and in_block(lines, line)
             or lines and kind in (".py", ".pyi", ".pyw") and in_docstring(lines, line))
 
 
-def verify(root, body, reply):
+class Unverified(ValueError):
+    """A citation that failed examine(); the message names the check that failed."""
+
+
+def examine(root, body, reply):
     """Only read a source path after matching an exact path, line number and quote in this packet.
-    Returns True, False, or "non_code" for a matched line in a test, manual, comment or docstring."""
+    Returns True, or "non_code" for a matched line in a test, manual, comment or docstring. Raises Unverified otherwise."""
     rel, line, quote = (reply.get(k) for k in ("file", "line", "quote"))
-    if not isinstance(rel, str) or type(line) is not int or line < 1 or not isinstance(quote, str) or not quote.strip():
-        return False
-    if not shown_in(body, rel, line, quote):
-        return False
+    if (not isinstance(rel, str) or type(line) is not int or line < 1 or not isinstance(quote, str) or not quote.strip()
+            or not shown_in(body, rel, line, quote)):
+        raise Unverified("quote not shown in packet")
     safe, _ = packet.locate(root, rel)
-    if not safe or safe != rel or Path(safe).suffix.lower() not in meaning_packet.CODE:
-        return False
+    if not safe or safe != rel or not (root / safe).is_file():
+        raise Unverified("file not found under --root")
+    if Path(safe).suffix.lower() not in meaning_packet.CODE:
+        raise Unverified("cited file is not a code file")
     lines = packet.text_lines(packet.decode((root / safe).read_bytes())[0])
     if line > len(lines):
-        return False
+        raise Unverified("source line changed since packing")
     source = lines[line-1]
     if source.strip() != quote.strip() and not (len(source) > packet.MAX_LINE_CHARS and quote.strip() in (
             packet.clip(source).strip(), source[:packet.MAX_LINE_CHARS].strip())):
-        return False
+        raise Unverified("source line changed since packing")
     return "non_code" if not meaning_packet.implementation(safe) or comment(safe, quote, lines, line) else True
 
 
+def verify(root, body, reply):
+    """Returns what examine() returns, or False where it raises Unverified."""
+    try:
+        return examine(root, body, reply)
+    except Unverified:
+        return False
+
+
+FENCED = re.compile(r"```(?:json)?[ \t]*\n(.*)\n```", re.DOTALL)
+
+
 def parse_group(raw, expected):
-    replies = loads(raw)
+    """Accept the bare array, or the same array after a leading BOM or inside exactly one enclosing code fence."""
+    raw = raw.removeprefix("\ufeff").strip()
+    fenced = FENCED.fullmatch(raw)
+    replies = loads(fenced[1] if fenced else raw)
     if not isinstance(replies, list) or any(not isinstance(r, dict) or type(r.get("id")) is not int for r in replies):
         raise ValueError("expected an array with integer ids")
     if sorted(r["id"] for r in replies) != sorted(i["id"] for i in expected):
@@ -216,9 +257,7 @@ def decide(args, task, reply, text):
         return {"status": "needs_context"}
     if reply.get("status") != "complete" or not isinstance(reply.get("answer"), str) or not reply["answer"].strip():
         raise ValueError("incomplete answer")
-    found = verify(args.root.resolve(strict=True), body, reply)
-    if not found:
-        raise ValueError("quote missing from packet or current source")
+    found = examine(args.root.resolve(strict=True), body, reply)
     cited = {key: reply[key] for key in ("file", "line", "quote", "answer")}
     if found == "non_code":
         return {"status": "non_code_citation", "reason": "cites a test, manual, comment or docstring, "
@@ -257,7 +296,13 @@ def check_input(args, tasks, steps, text):
 def check(args):
     groups = load_manifest(read(args.job, "manifest.json"))
     answers = args.job / "out"
-    launches = [loads(s) for s in read(answers, "results.jsonl").split("\n") if s.strip()]
+    launches = []
+    for number, s in enumerate(read(answers, "results.jsonl").split("\n"), 1):
+        if s.strip():
+            try:
+                launches.append(loads(s))
+            except ValueError as exc:
+                raise ValueError(f"results.jsonl line {number} is not valid JSON ({exc})") from None
     latest, succeeded, mismatched = {}, {}, set()
     for launch in launches:
         if (not isinstance(launch, dict) or not isinstance(launch.get("answer"), str)

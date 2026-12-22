@@ -19,7 +19,7 @@ No step here spends model tokens. Local work still uses disk, RAM and processor 
 | `--reserve` | Authority to reserve memory and prevent sleep | The `reserved` notes in `LIVE.json` show what took effect, and name each index file that could not be reserved |
 | Packets | Approval to write packets and use the GPU | `packets` holds output for your report |
 | `status`, `compare` | Read access | You get one JSON object |
-| `changed`, `check` | Lane access, as both can update the index | You get counts or verdicts |
+| `changed`, `check` | Lane access, as `changed` refreshes the index | You get counts or verdicts |
 | `close` | Lane owner only | `state` is `closed` and, for a held lane, `holder_stopped` is true |
 
 ## Count first
@@ -31,7 +31,7 @@ python -I -B scripts/count.py report COUNT --depth 1
 
 - The count needs no model. It hashes only eligible files that share a size with another file.
 - It counts secret-looking names but never opens those files.
-- `--seconds N`, or a file named `STOP` in `COUNT`, stops the hashing. Files already being read are finished and saved, so the next build carries on.
+- `--seconds N`, or a file named `STOP` in `COUNT`, stops the hashing. Files already being read are finished and saved, so the next build carries on. That build removes the `STOP` file itself.
 - One build at a time may use `COUNT`. A second one exits 2.
 - "No known copy" does not prove a file is unique. Check the files themselves before deleting anything.
 - "Has a copy outside" can mean the copy is in another folder that is also going. Before a delete, check each copy against the folders that are staying.
@@ -41,7 +41,11 @@ python -I -B scripts/count.py report COUNT --depth 1
 
 ## Hot path
 
-Start with a small subfolder as `project`, one report in `reports` and one finding. Broaden only after all three checks pass.
+Start with a small subfolder as `project`, one report in `reports` and one finding. Broaden only after these three checks pass:
+
+1. `status` shows `held` and `live` as true.
+2. `packets` holds a packet for your report.
+3. The verdict from `confirm` is `CONFIRMED` for a line from that packet.
 
 Open the lane and check it.
 
@@ -74,7 +78,8 @@ python -I -B scripts/bridge.py LANE/index confirm "src/app.py" 12 "def main"
 - Read the printed verdict. The bridge exits 0 for both `CONFIRMED` and `NOT CONFIRMED`.
 - A match can sit within three lines. Look for `on that exact line` when the line number matters.
 - `CONFIRMED` proves the words are in the text the holder read. It does not prove the finding is right.
-- The current holder reads the file on disk for each confirmation. The note `unchanged since it was indexed` means the size, timestamp and chunk fingerprints also match. A confirmation leaves the index alone. Restart any older holder after upgrading.
+- After you upgrade, restart any holder that is still running.
+- `confirm` reads the file on disk each time. The note `unchanged since it was indexed` means the size, timestamp and chunk fingerprints also match.
 - A script confirms faster than an agent. Have agents hand back `path | line | quoted words`, and let a script run `confirm` on each before a dearer model sees them. 57 picks were checked in 0.6 seconds this way.
 
 ## Other live calls
@@ -99,7 +104,7 @@ A lane manages `holder.py keep` for you. For a separately built index use `pytho
 - In `status`, `holder.card` names the device and `holder.card_held` shows whether the model is loaded.
 - `holder.last_refresh_age_seconds` is the time since the last successful refresh. `holder.keeper_error` and `holder.card_keeper_error` show the last error each background thread survived, with its time. A large age with an error means automatic refreshes are failing; read `holder.log`.
 - `--gpu-idle 120` waits longer before release. `--gpu-idle 0` keeps the model loaded, so ask first on a shared computer.
-- `--reserve` asks Windows to lock the index pieces, pin memory and keep the computer awake. It does not lock the project.
+- `--reserve` asks Windows to lock the index pieces, pin memory and keep the computer awake. It does not lock the project. On Linux and macOS it reserves nothing, and `status` says so.
 
 ```bash
 python -I -B scripts/lane.py open project LANE --reserve --gpu-idle 120 --note "approved long run"
@@ -131,6 +136,8 @@ python -I -B scripts/lane.py changed LANE
 python -I -B scripts/lane.py check LANE findings.tsv --out checked-a.tsv
 ```
 
+`changed` first asks the holder to re-read the edited files. Add `--no-refresh` when you only want the lists.
+
 A second chat with lane access can check the same findings, then either chat can compare.
 
 ```bash
@@ -143,7 +150,7 @@ python -I -B scripts/lane.py compare checked-a.tsv checked-b.tsv
 - `compare` exits 0 for agreement and 6 for a difference.
 - `compare` matches rows by path and line. All quotations at a location count, including repeated ones. Different wording, verdicts or exact-line flags produce a difference. The order of rows and the checker used do not matter.
 
-Close only a lane you own. The script checks the root, not who you are.
+Only the chat that owns the lane runs `close`. The script does not check who runs it.
 
 ```bash
 python -I -B scripts/lane.py close LANE
@@ -176,18 +183,19 @@ These numbers are from one tree of 320,000 files and 12 GB on one laptop, measur
 - **Exit 4 from `lane.py`.** The folder has no `LANE.json`, or the file is damaged.
 - **Exit 7 from `open`.** The count failed, or `LANE.json` could not be written. Read `error`, then `count.log`.
 - **Exit 7 from `check`.** The output file could not be written. The results are still in the printed JSON.
-- **Exit 7 from `close`.** The lane stays open. Read `error`. The page could not be written, `LIVE.json` is damaged or the holder has not stopped. The owner must confirm the holder has ended before removing a stale notice. When `close` can confirm that itself, it says so at once and names the file to remove.
+- **Exit 7 from `close`.** The lane stays open. Read `error`. The closing page (`LANE/CLOSE.md`, or the `--page` path) could not be written, `LANE/index/LIVE.json` is damaged or the holder has not stopped. Remove `LIVE.json` only when `close` names it, or when you have confirmed that the holder's process has ended. Then close again.
 - **Exit 2, 3 or 4 from `bridge.py`.** Exit 2 means bad usage, including too many arguments: quote any text with spaces, because a quote the shell split up is refused. Exit 3 means no live holder answers, or `LIVE.json` or the answer is broken. Exit 4 means the holder refused the request.
 - **Packages seem missing.** `-I` ignores user-site packages. Use a Python environment that contains the optional parts.
 
 ## Limits
 
 - **Modified times.** Search, `changed`, refresh and `lines` can miss a same-size edit that keeps the original modification time. Use `confirm` or read the file directly to check a finding.
+- **Age.** `find` and `ask` answer from the last refresh, at most `--every` seconds old (60 by default). `confirm` reads the file now.
 - **Re-indexing.** For a new snapshot, close the lane and open one in a fresh directory. Reopening the same lane can reuse the old record. Confirmation alone never rewrites search results.
 - **Hashes.** Count hashes are reused when size and time match. They describe the last count, not the file now.
 - **Root label.** `ROOT.sha256` hashes the resolved root path, not the contents. Moving the root requires a new index.
 - **Unlabelled indexes.** Keep old ones for reporting only. Build a new index and never add the label by hand.
-- **Exclusions.** The walk skips links, junctions, inaccessible entries and names with line breaks. The index also skips secret-looking names, skipped folders, unsupported types and oversized files.
+- **Exclusions.** The walk skips links, junctions, inaccessible entries and names with line breaks. The index also skips secret-looking names, skipped folders, unsupported types and files over 400,000 bytes. `confirm` answers `not an indexed text file` for those.
 - **Secrets.** Detection uses names. A secret inside an ordinary source file can enter the index.
 - **Storage.** The index stores source text on disk and in RAM. Closing keeps the disk copy, and old text can remain after a file changes. Check `holder.ram_mb` in `status`, as nothing caps RAM.
 - **Isolation.** Neither a lane nor a copied job is a sandbox.

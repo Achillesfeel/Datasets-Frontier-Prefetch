@@ -9,11 +9,13 @@ import re
 import stat
 import sys
 import tempfile
+import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import packet
 
 EXCLUDED = packet.SECRET_FOLDERS | packet.SKIP_FOLDERS | {".cache"}
+NAME_SURROGATE = 0x20000000     # bit set in the reparse tags that stand for another path: symlinks, junctions
 
 
 def checked_path(path, base=None):
@@ -34,7 +36,9 @@ def checked_path(path, base=None):
             info = part.lstat()
         except FileNotFoundError:
             continue
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        # Cloud placeholders and deduplicated files are reparse points too, but not links. An unknown tag is refused.
+        if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                                          and getattr(info, "st_reparse_tag", NAME_SURROGATE) & NAME_SURROGATE):
             raise ValueError(f"link or junction: {part.name}")
     resolved = path.resolve()
     if any(p.lower() in EXCLUDED or packet.looks_secret(p) for p in resolved.parts[-len(below):]):
@@ -57,9 +61,7 @@ def read_file(path):
     return data
 
 
-def invalid_part(part):
-    if not part or part.endswith((".", " ")):
-        return True
+def reserved_part(part):
     # Reject Windows device names even if a packet is prepared on another OS.
     if hasattr(ntpath, "isreserved"):
         return ntpath.isreserved(part)
@@ -73,11 +75,14 @@ def file_list(path):
     seen = set()
     for i, name in enumerate(names, 1):
         if (not isinstance(name, str) or not name.isprintable() or re.search(r'[\\:<>?"*|]', name)
-                or any(invalid_part(p) for p in name.split("/"))):
+                or any(not p or p.endswith((".", " ")) for p in name.split("/"))):
             raise ValueError(f"invalid relative path at entry {i} in --files")
-        if name.casefold() in seen:
+        if any(reserved_part(p) for p in name.split("/")):
+            raise ValueError(f"invalid relative path at entry {i} in --files: Windows reserved device name (aux, con, nul, ...)")
+        key = unicodedata.normalize("NFC", name).casefold()     # one file on macOS and Windows
+        if key in seen:
             raise ValueError(f"duplicate path: {name}")
-        seen.add(name.casefold())
+        seen.add(key)
     return names
 
 
@@ -111,6 +116,10 @@ def write_job(root, names, out, max_bytes):
             path = checked_path(root / name, root)
             if not path.is_relative_to(root) or path.relative_to(root).as_posix() != name:      # text: Path ignores case on Windows
                 raise ValueError(f"unexpected resolved path: {name} is {path.name if path.is_relative_to(root) else 'outside --root'}")
+            for part in (*reversed(list(path.parents)[:len(name.split("/")) - 1]), path):
+                # resolve() keeps the typed spelling off Windows; a missing file is left for read_file to report
+                if os.path.lexists(part) and part.name not in os.listdir(part.parent):
+                    raise ValueError(f"unexpected resolved path: {name} is not the name on disk")
             data = read_file(path)
             try:
                 text = data.decode("utf-8-sig")
@@ -133,7 +142,18 @@ def write_job(root, names, out, max_bytes):
         manifest = dict(files=hashes, packet_sha256=hashlib.sha256(body).hexdigest(), bytes=len(body))
         (stage / "packet.md").write_bytes(body)
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        stage.rename(out)
+        claimed = os.name != "nt"                           # POSIX rename replaces an empty directory: claim the name first
+        if claimed:
+            out.mkdir()
+        try:
+            stage.rename(out)
+        except BaseException:
+            if claimed:
+                try:
+                    out.rmdir()
+                except OSError:                             # another run put something in it
+                    pass
+            raise
     return dict(files=len(hashes), bytes=len(body), out=str(out))
 
 

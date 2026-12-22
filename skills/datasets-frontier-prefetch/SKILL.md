@@ -25,16 +25,16 @@ Why: a tool-using chat pays for its whole context again on every turn, so a job 
 
 ## Run
 
-Run examples from this skill folder.
+The commands below are examples. Run them with this skill folder as the current folder, so `scripts/` is found. Replace `project`, `files.json`, `reports`, `packets` and `job` with full paths of your own.
 
 ```sh
 python -I -B "scripts/job_packet.py" --root project --files files.json --out job
-python -I -B "scripts/meaning_packet.py" --root project --reports-dir reports --out-dir packets --code-first --max-bytes 8000 --wide-bytes 24000
+python -I -B "scripts/meaning_packet.py" --root project --reports-dir reports --out-dir packets --code-first --max-bytes 8000 --wide-bytes 24000 --keywords-only
 ```
 
 - List project-relative paths in `files.json`, for example `["src/main.py"]`. For a search use one Markdown file per question in `reports/`.
 - Name a new `job` folder outside the project. The command refuses an existing one.
-- Use `--keywords-only` to skip local embeddings. Each `reports/NAME.md` gives `packets/NAME.md` and `packets/wide/NAME.md`. Retry with the wide packet only when evidence is missing.
+- `--keywords-only` skips local embeddings. Drop it only when keywords miss the code. Each `reports/NAME.md` gives `packets/NAME.md` and `packets/wide/NAME.md`. Retry with the wide packet only when evidence is missing.
 
 ## Produce a checked patch
 

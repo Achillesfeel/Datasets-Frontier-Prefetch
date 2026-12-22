@@ -114,7 +114,7 @@ class Count(unittest.TestCase):
                 (dest / name).write_bytes(b"10\t123\t0\told.txt\n")
                 self.assert_refuses_build(self.root, dest)
                 if name == "files.tsv":
-                    self.assertIn("old.txt", run("report", str(dest)))
+                    self.assertRegex(run("report", str(dest)), r"(?m)^\. +1 ")
                     self.assertFalse((dest / "ROOT.sha256").exists())
 
     def test_binding_check_is_read_only_and_respects_other_index_patterns(self):
@@ -128,9 +128,13 @@ class Count(unittest.TestCase):
         self.assertFalse((self.index / "ROOT.sha256").exists())
 
     def test_stopped_and_failed_hashes_remain_pending(self):
-        self.index.mkdir()
-        (self.index / "STOP").touch()
-        with patch.object(count, "file_hash") as hash_file:
+        real = count.walk
+
+        def walk(*args, **kwargs):                 # STOP appears while the build runs: one from before is cleared
+            found = real(*args, **kwargs)
+            (self.index / "STOP").touch()
+            return found
+        with patch.object(count, "walk", walk), patch.object(count, "file_hash") as hash_file:
             self.assertIn("pending hashes: 3", run("build", str(self.root), str(self.index)))
             hash_file.assert_not_called()
         self.assertIn("still to hash: 3", run("report", str(self.index)))
@@ -143,7 +147,8 @@ class Count(unittest.TestCase):
 
     def test_tsv_round_trip_for_undecodable_bytes_tabs_and_literal_escapes(self):
         # Simulate POSIX names even on Windows. These reach both TSV writers and readers.
-        names = ["bad-\udcff", "column\tbreak", r"bad-\udcff", "café"]
+        folders = ["bad-\udcff", "column\tbreak", r"bad-\udcff", "café"]
+        names = [f"{folder}/f" for folder in folders]
         records = [(name, 5, 42, False) for name in names]
         with patch.object(count, "walk", return_value=records), patch.object(count, "file_hash", return_value="abc"):
             run("build", str(self.root), str(self.index))
@@ -156,7 +161,7 @@ class Count(unittest.TestCase):
         self.assertEqual(files, records)
         self.assertEqual(set(hashes), set(names))
         run("report", str(self.index))
-        self.assertEqual(set(json.loads((self.index / "report.json").read_bytes())), set(names))
+        self.assertEqual(set(json.loads((self.index / "report.json").read_bytes())), set(folders))
 
     def test_walk_omits_line_breaks_before_descending_or_opening(self):
         entries = [SimpleNamespace(name="bad" + sep + "name") for sep in ("\n", "\r", "\v", "\x85", "\u2028")]
@@ -173,13 +178,14 @@ class Count(unittest.TestCase):
         self.assertFalse(any("\n" in f[0] for f in files))
 
     def test_cli_outputs_utf8_even_with_a_legacy_console_encoding(self):
-        (self.root / "日本語.txt").write_text("hello", encoding="utf-8")
+        (self.root / "日本語").mkdir()
+        (self.root / "日本語" / "a.txt").write_text("hello", encoding="utf-8")
         run("build", str(self.root), str(self.index))
         setup = ("import sys, runpy; sys.stdout.reconfigure(encoding='ascii'); sys.argv = sys.argv[1:]; "
                  "runpy.run_path(sys.argv[0], run_name='__main__')")
         result = subprocess.run([sys.executable, "-I", "-B", "-c", setup, str(scripts / "count.py"), "report",
                                  str(self.index)], capture_output=True, timeout=15, check=True)
-        self.assertIn("日本語.txt", result.stdout.decode("utf-8"))
+        self.assertIn("日本語", result.stdout.decode("utf-8"))
 
     def test_walk_opens_nothing_and_follows_no_link(self):
         try:

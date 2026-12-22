@@ -15,13 +15,16 @@ that looks like a secret. Use bridge.py to talk to it.
 import argparse
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 import secrets
+import signal
 import socket
 import sys
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +45,7 @@ TERM_CHARS = 8_000_000                    # most text the word counts kept for a
 BATCH_SECONDS = 2.0                      # a batch starts no further report after this long
 SPARE_ROWS, SPARE_SHARE = 1024, 8        # spare rows in the vector array: this many, or one for every 8 held if that is more
 REFRESH_WAIT = 240.0                     # longest a /refresh waits for a running refresh before it gives up
+DRAIN_BYTES = 64_000_000                 # most of a refused body that is read and dropped so the client can read the error
 
 
 def replace_file(tmp, dest, tries=20, pause=0.05):
@@ -50,7 +54,7 @@ def replace_file(tmp, dest, tries=20, pause=0.05):
         try:
             return os.replace(tmp, dest)
         except PermissionError:
-            if n == tries - 1:
+            if os.name != "nt" or n == tries - 1:     # elsewhere a refusal is permanent: no wait
                 raise
             time.sleep(pause)
 
@@ -105,6 +109,7 @@ class Held:
             self.vec = np.empty((0, warm.shape[1]), dtype=np.float32)
         self.load_seconds = time.perf_counter() - t
         self.asked, self.refreshing, self.last_refresh, self.refreshed_at = 0, False, None, None
+        self.refreshed_wall = None                         # wall-clock time of that refresh: monotonic stops while the computer sleeps
         self.refresh_lock = threading.Lock()               # one refresh at a time; a caller that meets one waits for it
         self.keeper_error = self.card_keeper_error = None  # the last error each keeper thread survived, with its time
 
@@ -120,17 +125,20 @@ class Held:
     def embed(self, texts):
         """Embed on the card, loading the model first if it was released. Every load is timed."""
         with self.gpu_lock:
-            if self.gpu is None:
-                t = time.perf_counter()
-                self.gpu = gpu.Gpu(self.model, device=self.device or "auto", max_tokens=self.max_tokens, token_budget=4096)
-                self.device = self.gpu.device
-                self.gpu_load_seconds.append(round(time.perf_counter() - t, 2))
-            self.embedding = (time.monotonic(), len(texts))
+            self.embedding = (time.monotonic(), len(texts))    # set before the load: a stuck load must show in stalled() too
             try:
-                return self.gpu.embed(texts)
+                if self.gpu is None:
+                    t = time.perf_counter()
+                    self.gpu = gpu.Gpu(self.model, device=self.device or "auto", max_tokens=self.max_tokens, token_budget=4096)
+                    self.device = self.gpu.device
+                    self.gpu_load_seconds.append(round(time.perf_counter() - t, 2))
+                    self.embedding = (time.monotonic(), len(texts))    # the embedding gets its whole allowance after a load
+                try:
+                    return self.gpu.embed(texts)
+                finally:
+                    self.gpu_used = time.monotonic()
             finally:
                 self.embedding = None
-                self.gpu_used = time.monotonic()
 
     def stalled(self, base, per_text):
         """Seconds an embedding has run past its allowance (base + per_text per text), or 0. Read without the lock."""
@@ -202,8 +210,9 @@ class Held:
 
     # ---- keeping current --------------------------------------------------------------------------------------
 
-    def _reindex(self, rels):
-        """Re-read these files, embed chunks never seen, update RAM and the SSD copy. Returns how many chunks were new."""
+    def _reindex(self, rels, unread=None):
+        """Re-read these files, embed chunks never seen, update RAM and the SSD copy. Returns how many chunks were new.
+        A file that cannot be read keeps its old record; its path is added to `unread` when that list is given."""
         new_h, new_t, records, met = [], [], [], set()
         for rel in rels:
             p = self.root / rel
@@ -211,6 +220,8 @@ class Held:
                 st = p.stat()
                 cs = indexer.file_chunks(mp.code_packet.decode(p.read_bytes())[0])
             except OSError:
+                if unread is not None:
+                    unread.append(rel)
                 continue
             for a, b, body, h in cs:
                 if h not in self.row and h not in met:
@@ -259,6 +270,8 @@ class Held:
         self.refreshing = True
         t = time.perf_counter()
         try:
+            with self.lock:
+                before = list(self.files)                  # a file a question indexes during the walk is not a deleted one
             seen, changed, skipped = set(), [], Counter()
             for rel, size, mtime, secret in count.walk(str(self.root), prune=mp.folder_packet.packet.SKIP_FOLDERS, skipped=skipped):
                 if secret or Path(rel).suffix.lower() not in mp.CODE or size > mp.MAX_FILE_BYTES or size == 0:
@@ -271,17 +284,20 @@ class Held:
                     changed.append(rel)
             if skipped["inaccessible"] and not self.root.is_dir():
                 raise OSError("the project folder cannot be reached; the index is kept as it was")
-            with self.lock:
-                gone = [rel for rel in self.files if rel not in seen]
+            gone = [rel for rel in before if rel not in seen]
             if skipped["inaccessible"]:                    # a folder that could not be listed does not show its files are gone
                 gone = [rel for rel in gone if not self.may_remain(rel)]
             with self.lock:
                 self.saver.remove_files(gone)
                 for rel in gone:
                     self._set_file({"p": rel, "deleted": True})
-            new = self._reindex(changed) if changed else 0
+            unread = []
+            new = self._reindex(changed, unread) if changed else 0
+            self.refreshed_wall = time.time()                # before refreshed_at, which status reads as "both are set"
             self.last_refresh, self.refreshed_at = time.strftime("%Y-%m-%d %H:%M:%S"), time.monotonic()
             out = {"changed_files": len(changed), "deleted_files": len(gone), "new_chunks": new, "seconds": round(time.perf_counter() - t, 1)}
+            if unread:                                     # changed on disk but not folded in: the old chunks are still served
+                out["unreadable_files"] = len(unread)
             if waited:
                 out["waited_seconds"] = round(t - t0, 1)
             return out
@@ -295,7 +311,7 @@ class Held:
             return True
         try:
             (self.root / rel).stat()
-        except (FileNotFoundError, NotADirectoryError):
+        except (FileNotFoundError, NotADirectoryError, ValueError):   # ValueError: a NUL in the name, which no disk holds
             return False
         except OSError:
             return True
@@ -304,8 +320,8 @@ class Held:
     def readable(self, rel):
         """May the holder read this path? Only what a refresh would index: inside the root, no secret name or folder,
         a code or text type, not too big. Anything else is refused before the disk is touched."""
-        if not rel or "\\" in rel or rel.startswith("/") or ":" in rel:
-            return False                                   # backslashes, UNC, absolute and drive paths: refused unread
+        if not rel or "\\" in rel or rel.startswith("/") or ":" in rel or "\x00" in rel:
+            return False                                   # backslashes, UNC, absolute and drive paths, a NUL: refused unread
         parts = rel.split("/")
         if any(p in ("", ".", "..") for p in parts):
             return False
@@ -315,12 +331,12 @@ class Held:
             return False
         if rel not in self.files and any(p.lower() in mp.folder_packet.packet.SKIP_FOLDERS for p in parts[:-1]):
             return False                                   # an indexed file is in a folder such as Venv, which no refresh skips
-        p = (self.root / rel).resolve()
-        if not p.is_relative_to(self.root.resolve()) or p != self.root.resolve() / rel:
-            return False
-        try:
+        try:                                               # RuntimeError: a symlink loop, on Python 3.12 and earlier
+            p = (self.root / rel).resolve()
+            if not p.is_relative_to(self.root.resolve()) or p != self.root.resolve() / rel:
+                return False
             return 0 < p.stat().st_size <= mp.MAX_FILE_BYTES
-        except OSError:
+        except (OSError, RuntimeError):
             return False
 
     def refusal(self, rel):
@@ -332,9 +348,45 @@ class Held:
     def spelled(self, rel):
         """This path as the disk spells it: Windows opens SRC/Main.py as src/main.py, which must not get a second record."""
         rel = rel.replace("\\", "/")
-        if rel in self.files or not self.readable(rel):
+        if rel in self.files:
             return rel
-        return (self.root / rel).resolve().relative_to(self.root.resolve()).as_posix()
+        if not self.readable(rel):
+            return self.indexed_spelling(rel)
+        rel = (self.root / rel).resolve().relative_to(self.root.resolve()).as_posix()
+        if rel in self.files:
+            return rel
+        # resolve() gives the disk's spelling on Windows only: elsewhere each part is matched against its folder's listing.
+        fold = lambda s: unicodedata.normalize("NFC", s).casefold()
+        at, parts = self.root, []
+        for name in rel.split("/"):
+            try:
+                names = os.listdir(at)
+            except OSError:
+                return rel
+            if name not in names:
+                same = [n for n in names if fold(n) == fold(name)]
+                if len(same) != 1:
+                    return rel
+                name = same[0]
+            parts.append(name)
+            at = at / name
+        return "/".join(parts)
+
+    def indexed_spelling(self, rel):
+        """An indexed file in a folder such as Venv, asked for as venv: readable() refuses that spelling unread, so the
+        disk never respells it. The indexed path that is the same file on disk is returned, else rel as it came."""
+        low = rel.lower()
+        if not any(p in mp.folder_packet.packet.SKIP_FOLDERS for p in low.split("/")[:-1]):
+            return rel
+        with self.lock:
+            same = [k for k in self.files if k.lower() == low]
+        for k in same:
+            try:
+                if self.readable(k) and os.path.samefile(self.root / rel, self.root / k):
+                    return k
+            except OSError:
+                pass
+        return rel
 
     def current(self, rel):
         """True when the file on disk is the one that was indexed. A changed file is re-read first; a file not yet
@@ -504,7 +556,8 @@ class Held:
                         return {"chunks": [], "searched": 0, "ran_on": self.device}
                     if len(rows) > CANDIDATES:
                         table = self._table(rows, places, code_first)
-                        cache[("table", code_first) if table else ("rows", code_first)] = table or (rows, places)
+                    # Also for few chunks: they may prove too large to keep below, and the next call must not walk every hash again.
+                    cache[("table", code_first) if table else ("rows", code_first)] = table or (rows, places)
             if table:
                 rows, file_number, row_number, make, kw = table
                 searched = len(rows)
@@ -563,7 +616,8 @@ class Held:
         return {"answers": answers}
 
     def copies_of(self, rel):
-        rel = rel.replace("\\", "/")
+        if rel not in self.copy_stamps:                    # on Linux and macOS a backslash can be part of a file name
+            rel = rel.replace("\\", "/")
         def current_stamp(path):
             if path not in self.copy_stamps:
                 return False
@@ -585,7 +639,8 @@ class Held:
                 "asked": self.asked, "last_refresh": self.last_refresh, "card": self.device, "card_held": self.gpu is not None,
                 "card_loads_seconds": self.gpu_load_seconds[-5:], "card_loads": len(self.gpu_load_seconds), "card_releases": self.gpu_releases,
                 "card_idle_seconds": round(time.monotonic() - self.gpu_used),
-                "last_refresh_age_seconds": None if self.refreshed_at is None else round(time.monotonic() - self.refreshed_at),
+                # the larger of the two: monotonic misses time asleep, and a clock set back must not shorten the age
+                "last_refresh_age_seconds": None if self.refreshed_at is None else round(max(time.monotonic() - self.refreshed_at, time.time() - self.refreshed_wall)),
                 "keeper_error": self.keeper_error, "card_keeper_error": self.card_keeper_error}
 
 
@@ -597,11 +652,13 @@ def listen(port):
     so a fixed port is tried first; a strict bind would also refuse it for minutes after a holder there has ended."""
     if port:
         try:
-            socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5) as probe:
+                itself = probe.getsockname() == probe.getpeername()   # Linux can connect a free port to itself
         except OSError:
             pass                              # nobody answers there
         else:
-            raise OSError("another program listens on it")
+            if not itself:
+                raise OSError("another program listens on it")
     return ThreadingHTTPServer(("127.0.0.1", port), None)
 
 
@@ -665,6 +722,7 @@ def start(a):
                 if length < 0:                              # read(-1) would wait until the client hangs up
                     raise ValueError("Content-Length is negative")
                 if self.path == "/chunks-many" and length > 2 * mp.BATCH_BYTES:
+                    self._drain(length)                     # closing with the body unread would reset the connection
                     raise ValueError("the batch is too large")
                 b = json.loads(self.rfile.read(length) or b"{}")
                 if self.path == "/stop":
@@ -688,13 +746,27 @@ def start(a):
             if self.path == "/refresh":
                 note()
 
+        def _drain(self, length):
+            """Read and drop a refused body in small pieces, DRAIN_BYTES at most, so the reply reaches a client still sending."""
+            left = min(length, DRAIN_BYTES)
+            while left > 0:
+                got = self.rfile.read(min(left, 65536))
+                if not got:
+                    break
+                left -= len(got)
+
         def _send(self, obj, code=200):
             data = json.dumps(obj).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            out, self.wfile = self.wfile, io.BytesIO()      # the headers are collected, so they leave with the body in one send
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                head = self.wfile.getvalue()
+            finally:
+                self.wfile = out
+            self.wfile.write(head + data)
 
     server.RequestHandlerClass = Handler
     since = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -744,6 +816,16 @@ def start(a):
             except Exception as exc:                        # the watchdog must outlive a failed release or notice
                 survived("card_keeper_error", exc)
     threading.Thread(target=card_keeper, daemon=True).start()
+    stopped_by = []                                         # the signal that asked for the stop, if one did
+
+    def on_signal(signum, frame):
+        stopped_by.append(signum)
+        threading.Thread(target=server.shutdown, daemon=True).start()    # as /stop does: the finally below runs
+    if threading.current_thread() is threading.main_thread():
+        for name in ("SIGTERM", "SIGHUP"):                  # Windows has no SIGHUP
+            sig = getattr(signal, name, None)
+            if sig is not None and signal.getsignal(sig) == signal.SIG_DFL:    # one ignored, as under nohup, stays ignored
+                signal.signal(sig, on_signal)
     try:
         server.serve_forever()
     finally:
@@ -751,14 +833,22 @@ def start(a):
             done.set()
         server.server_close()
         # A re-index may be writing to the SSD copy. The lock is kept to the end, or the exit would cut a later write.
-        held.lock.acquire(timeout=30)
+        while not held.lock.acquire(timeout=30):
+            print("stop: a write to the SSD copy is still running; waiting for it to end", flush=True)
         try:
             held.saver.close()
         except Exception as exc:                            # still a stop: keep must not start the holder again
             print(f"stop: the last write failed: {type(exc).__name__}: {exc}; the next refresh does that part again", flush=True)
         res.release()
-        drop_note()
-        print("stopped: LIVE.json removed", flush=True)
+        try:
+            drop_note()
+        except OSError as exc:                              # still a stop: keep must not start the holder again
+            print(f"stop: LIVE.json could not be removed: {type(exc).__name__}: {exc}; the next holder writes its own", flush=True)
+        else:
+            print("stopped: LIVE.json removed", flush=True)
+    if stopped_by:                                          # cleaned up; now end as the signal would have, with its exit status
+        signal.signal(stopped_by[0], signal.SIG_DFL)
+        os.kill(os.getpid(), stopped_by[0])
 
 
 def check_start(a):
@@ -786,7 +876,8 @@ def check_start(a):
                 if not (Path(a.index) / name).is_file():
                     raise ValueError(f"the index is missing {name}")
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise SystemExit(f"keep: the holder cannot start: {exc}") from exc
+        print(f"keep: the holder cannot start: {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(CANNOT_START) from exc
 
 
 def main():

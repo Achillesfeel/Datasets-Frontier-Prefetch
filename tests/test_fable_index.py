@@ -50,7 +50,7 @@ def test_f152_model_is_built_only_when_files_need_work(tmp_path, monkeypatch):
     monkeypatch.setattr(index.gpu, "Gpu", FakeGpu, raising=False)
     monkeypatch.setattr(index.save, "Saver", fake_saver)
     monkeypatch.setattr(index.count, "bind_root", lambda *args: root)
-    monkeypatch.setattr(index.mp.folder_packet, "scan", lambda r: ([("a.py", st.st_size)], []))
+    monkeypatch.setattr(index.mp.folder_packet, "scan", lambda r, **kw: ([("a.py", st.st_size)], []))
     monkeypatch.setattr(index.mp, "CODE", {".py"})
     a = types.SimpleNamespace(root=str(root), index=str(out), model="model", max_tokens=256,
                               token_budget=4096, readers=1, meter=60, seconds=0)
@@ -87,7 +87,7 @@ def test_f154_stop_skips_queued_files(tmp_path, monkeypatch):
     monkeypatch.setattr(index.gpu, "Gpu", lambda *a, **k: card, raising=False)
     monkeypatch.setattr(index.save, "Saver", lambda *a, **k: saver)
     monkeypatch.setattr(index.count, "bind_root", lambda *a, **k: root)
-    monkeypatch.setattr(index.mp.folder_packet, "scan", lambda r: ([(n, (root / n).stat().st_size) for n in names],))
+    monkeypatch.setattr(index.mp.folder_packet, "scan", lambda r, **kw: ([(n, (root / n).stat().st_size) for n in names],))
     monkeypatch.setattr(index.mp, "CODE", {".py"})
     monkeypatch.setattr(index, "file_chunks", chunks)
     before = set(threading.enumerate())
@@ -106,7 +106,7 @@ def test_f155_reader_failure_ends_build(tmp_path, monkeypatch):
     card = types.SimpleNamespace(device="none", chunks=0, seconds={"tokenise": 0.0, "card": 0.0})
     monkeypatch.setattr(index.gpu, "Gpu", lambda *a, **k: card, raising=False)
     monkeypatch.setattr(index.count, "bind_root", lambda root, *a: root)
-    monkeypatch.setattr(index.mp.folder_packet, "scan", lambda root: ([("a.py", 6)],))
+    monkeypatch.setattr(index.mp.folder_packet, "scan", lambda root, **kw: ([("a.py", 6)],))
     lines = []
     monkeypatch.setattr(index.Meter, "line", lambda *a: lines.append(1) or "meter")
 

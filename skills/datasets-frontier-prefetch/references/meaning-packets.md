@@ -3,9 +3,9 @@
 Use meaning packets when a plain-language report names no file. The script ranks project code against each report and writes one numbered packet per report.
 
 - Run every command from the skill folder. In a clone it is `skills/datasets-frontier-prefetch`.
-- Use `python3` instead of `python` on Linux.
+- Use `python3` instead of `python` on Linux and macOS.
 - Replace uppercase names with your own paths, and quote paths that contain spaces.
-- Keep reports, packets and jobs outside the project. A one-off run leaves this run's reports and earlier packets out of its search, but a live holder does not.
+- Keep reports, packets and jobs outside the project. If they are inside it, a [live holder](#choose-one-off-or-live) searches reports and earlier packets as if they were project code. A one-off run leaves this run's reports and earlier packets out of its search.
 
 ## Know what needs authority
 
@@ -34,7 +34,7 @@ python -I -B scripts/meaning_packet.py --keywords-only --code-first --root PROJE
 - Use `--code-first` for implementation questions only. It skips common tests, prose and configuration files.
 - Leave it off when you want docs, settings or tests.
 - A packet shows each source line once, with or without `--code-first`.
-- Use a new output folder each time. A failed row can leave an older packet in place, but never a new main packet.
+- Use a new, empty output folder for every run. A failed report never writes a new main packet, which is the packet outside `wide`. In a reused folder, an older packet can stay in its place and look current.
 
 ## Handle a failed row
 
@@ -54,6 +54,8 @@ Retry only the failed report in a new folder.
 ~~~bash
 python -I -B scripts/meaning_packet.py --keywords-only --root PROJECT --report REPORTS/failed.md --out-dir PACKETS-retry --max-bytes 8000 --wide-bytes 24000
 ~~~
+
+The fixed packet stays in `PACKETS-retry`. `pack` reads one folder, so pack `PACKETS-retry` as its own job with a new `JOB` name. Use `PACKETS-retry/wide` for its second pass.
 
 Exit 2 means the script refused the input. Fix the message it prints before you run again.
 
@@ -97,17 +99,25 @@ python -I -B scripts/meaning_packet.py --root PROJECT --report REPORTS/one.md --
 
 ### Finding local models
 
-Use `--model-dir` for a specific model. Otherwise the script tries `PREFETCH_MODEL_DIR`, then model folders under `~/.cache/prefetch` and the search roots in `PREFETCH_MODEL_PLACES`. Separate search roots as you would for PATH. It can use BGE small and Jina code together. Check the probe’s `will_use` field. A held lane uses its own single model.
+The script looks for a model in this order:
+
+1. The folder you pass with `--model-dir`.
+2. The folder in `PREFETCH_MODEL_DIR`.
+3. Model folders under `~/.cache/prefetch` and the search roots in `PREFETCH_MODEL_PLACES`.
+
+Separate search roots with `;` on Windows or `:` on Linux, as in PATH.
+
+The script can use BGE small and Jina code together. Check the probe’s `will_use` field.
 
 ### Reuse vectors between runs
 
-Every one-off run embeds the whole project once per model. Add `--vector-cache DIR` when you will run the same project again, such as a trial report and then the full batch.
+Without `--vector-cache`, a one-off run that ranks by meaning embeds the whole project once per model. Add `--vector-cache DIR` when you will run the same project again, such as a trial report and then the full batch.
 
 - `DIR` gets one file per model with vectors and digests, no project text or paths. Vectors can still hint at the code, so keep `DIR` as private as the project. Delete it at any time.
 - Each row gains `vectors`, with the numbers `embedded` and `reused`.
 - An unchanged project gets the same vectors back, so the ranking is the same. After an edit, a graphics card may round new vectors differently in the last digits, which could swap two chunks that are almost tied. The text in a packet always comes from the files on disk.
 - Another model, device, `--batch` or runtime version starts its own file.
-- It is refused with `--keywords-only` and `--live-index`, when `DIR` is empty, and when `DIR` is inside `--root`, where the vectors could be committed.
+- It is refused with `--keywords-only` and `--live-index`, when no name is given for `DIR`, and when `DIR` is inside `--root`, where the vectors could be committed.
 
 ### What ranking found
 
@@ -127,31 +137,33 @@ Readers almost never guessed: 2 wrong answers in 270. When the code was not in t
 
 - **One-off** is the normal behaviour. Each run reads the project, embeds it if a model is ready, and stores no project index. With `--keywords-only` it loads no model. If no report can get a packet, it embeds nothing.
 - **One-off, repeated** adds `--vector-cache DIR`, with `DIR` outside the project. The first run embeds everything and later runs embed only new, changed or moved chunks. See [Reuse vectors between runs](#reuse-vectors-between-runs).
-- **Live** uses `--live-index LANE/index` to ask a running holder. The holder refreshes once per command and uses its own model. Updated clients send up to 16 reports per request when the holder supports batching. Older holders receive individual requests. The refresh compares size and modified time, so see the [limits](live-directory.md#limits) for an edit that keeps both.
+- **Live** uses `--live-index LANE/index` to ask a running holder. The holder refreshes once per command and uses its own single model. The refresh compares size and modified time, so see the [limits](live-directory.md#limits) for an edit that keeps both.
 
 ~~~bash
 python -I -B scripts/meaning_packet.py --live-index LANE/index --root PROJECT --reports-dir REPORTS --out-dir PACKETS-live --code-first --max-bytes 8000 --wide-bytes 24000
 ~~~
 
-- Leave out `--keywords-only`, `--model-dir`, `--device` and `--batch`.
+- Leave out `--keywords-only`, `--model-dir`, `--device`, `--batch` and `--vector-cache`.
 - The script exits 2 if the holder is not live, belongs to another root or is still refreshing after the holder's 240-second wait. It never falls back to a one-off run.
 - Read [live directory](live-directory.md) before you start or repair a holder.
 
 ## Grouped questions
 
-Keep the generated inputs, steps and receipts together. The checker rejects changed inputs or steps and mismatched packet names. It can verify older manifests by reconstructing the original batch.
+Keep the generated inputs, steps and receipts together. The checker rejects changed inputs or steps and mismatched packet names.
 
 Fix failed rows first, because `pack` cannot see missing packets. Keep each job inside one project and permission boundary.
+
+Pack only packets for implementation questions. For a question about tests or docs, read its packet yourself, because `check` gives exit 1 for any answer that cites them.
 
 ~~~bash
 python -I -B scripts/questions.py pack PACKETS JOB --size 4
 ~~~
 
 - Expect exit 0 and the right `questions` count. `JOB` must not already exist.
-- Give `JOB/steps.txt` and `JOB/in` to the one-shot launcher in the paired [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents) skill. Set its output to `JOB/out`.
-- Check its free `--plan` against the job’s authority and remaining budget. Do not add a contract flag.
+- Launch with `run_oneshot.py` from [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents): `--prompt-file JOB/steps.txt --packets-dir JOB/in --out-dir JOB/out`. Its [commands page](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents/blob/main/skills/datasets-frontier-bare-agents/references/commands.md#grouped-questions) has the full line.
+- Run it with the free `--plan` first, and check that against the job’s approval and remaining allowance. Leave out `--contract`: the generated steps set their own answer form.
 
-Check the answers against the current project root.
+Check the answers with the same `--root` you gave `meaning_packet.py`. The cited paths are relative to it.
 
 ~~~bash
 python -I -B scripts/questions.py check PACKETS JOB --root PROJECT > checked.json
@@ -170,7 +182,7 @@ python -I -B scripts/questions.py pack PACKETS/wide SECOND --retry checked.json
 ~~~
 
 - Save `checked.json` as UTF-8 with or without a byte order mark, or as UTF-16 with a byte order mark.
-- Check that existing authorisation and remaining spend cover `SECOND`.
+- Check that the existing approval and remaining allowance cover `SECOND`.
 
 ~~~bash
 python -I -B scripts/questions.py check PACKETS/wide SECOND --root PROJECT > checked-second.json
