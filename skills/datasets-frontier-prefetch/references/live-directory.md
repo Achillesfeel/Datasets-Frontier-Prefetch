@@ -32,6 +32,10 @@ python -I -B scripts/count.py report COUNT --depth 1
 - The count needs no model. It hashes only eligible files that share a size with another file.
 - It counts secret-looking names but never opens those files.
 - "No known copy" does not prove a file is unique. Check the files themselves before deleting anything.
+- "Has a copy outside" can mean the copy is in another folder that is also going. Before a delete, check each copy against the folders that are staying.
+- A file count does not prove that a repository's git history is held elsewhere. Before a delete, look up each of its ref tips in a copy that is staying.
+- Run the count first on any large tree. It is free, it says how much is worth reading at all, and it is the check a delete needs.
+- Hand agents the count index instead of a walk. Walk only with a pruned, time-limited `os.walk`, because raw walks of deep folders time out readers and can hang a search for over an hour.
 
 ## Hot path
 
@@ -68,6 +72,7 @@ python -I -B scripts/bridge.py LANE/index confirm "src/app.py" 12 "def main"
 - A match can sit within three lines. Look for `on that exact line` when the line number matters.
 - `CONFIRMED` proves the words are in the text the holder read. It does not prove the finding is right.
 - The current holder reads the file on disk for each confirmation. The note `unchanged since it was indexed` means the size, timestamp and chunk fingerprints also match. A confirmation leaves the index alone. Restart any older holder after upgrading.
+- A script confirms faster than an agent. Have agents hand back `path | line | quoted words`, and let a script run `confirm` on each before a dearer model sees them. 57 picks were checked in 0.6 seconds this way.
 
 ## Other live calls
 
@@ -80,7 +85,7 @@ python -I -B scripts/bridge.py LANE/index copies src/app.py
 python -I -B scripts/bridge.py LANE/index ask "Which function reads the input?" --out answer.md
 ```
 
-Use `--model MODEL` on open to select the local model explicitly. The default refresh interval is 60 seconds. Set `--every 0` for manual refreshes. Search results can lag pending edits. Confirm important lines again.
+Set `PREFETCH_LIVE` to the index folder to leave it out of each `bridge.py` command. Use `--model MODEL` on open to select the local model explicitly. The default refresh interval is 60 seconds. Set `--every 0` for manual refreshes. Search results can lag pending edits. Confirm important lines again.
 
 A lane manages `holder.py keep` for you. For a separately built index use `python -I -B scripts/holder.py keep PROJECT INDEX --model MODEL` in a dedicated terminal. Use `python -I -B scripts/bridge.py INDEX stop` to finish your standalone holder. Keep each index with one project and one writer.
 
@@ -107,6 +112,8 @@ python -I -B scripts/index.py build project LANE/index --model MODEL --seconds 6
 ```
 
 - Pass the same `--model MODEL` to `open`.
+- Stop a build with `--seconds N`, a file named `STOP` in the index folder, or Ctrl-C. The next `build` carries on.
+- `--max-tokens` defaults to 256. Shorter is faster and finds less. On one card with one small model, 128 tokens gave 385 chunks a second and placed 30 of 54 bugs, 256 gave 174 and 35, and 512 gave 56 and 41 (meaning ranking alone). Use 256 to map a big tree, and 512 where finding the exact code matters.
 - Save findings as UTF-8, one per line, with tabs between path, line and quoted words.
 
 ```text
@@ -139,6 +146,20 @@ python -I -B scripts/lane.py close LANE
 ```
 
 - `close` writes `LANE/CLOSE.md` and stops the holder. It does not delete or move project files.
+
+## Measured once
+
+These numbers are from one tree of 320,000 files and 12 GB on one laptop, measured once.
+
+| Step | Result |
+|---|---|
+| Count | Counted in 23 s. 308,000 files hashed in 158 s. 61% of the space was copies |
+| Index | 162,591 text files in 32 minutes. 238,280 unique chunks (26% of all). 705 MB on disk |
+| Hold | Loaded in 8 s. 816 MB of RAM. Back in 10 s after a hard kill |
+| Bridge | Lines of a file in 0.13 s. A search by meaning over 238,280 chunks in under 1 s |
+
+- A whole drive of 2.4 M files was counted and hashed in 41 minutes.
+- Holder RAM came to about 5 MB for every 1,000 text files, because copies are held once. 150,000 files came to about 520 MB.
 
 ## When something fails
 

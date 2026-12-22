@@ -7,6 +7,8 @@ description: "Gather the files, code or GitHub data a job needs before work star
 
 Gather evidence first. A mention of this skill approves no launch, spending, sharing or edits.
 
+Why: a tool-using chat pays for its whole context again on every turn, so a job costs its turns times its context. Reading done by a script first costs no turns.
+
 ## Choose
 
 - Read one or two known places directly.
@@ -47,6 +49,7 @@ python -I -B "scripts/meaning_packet.py" --root project --reports-dir reports --
 - Remove private material. [Secret screening](references/packets.md) checks names, not contents.
 - Record launches, retries and receipt costs. Write "unknown" without a receipt.
 - Match quotes to the current files on disk, then test behaviour.
+- Before calling anything missing, say where you looked. Read every page of a listing, every branch and a packet's last line. See [GitHub reads](references/github-reads.md#before-calling-anything-missing).
 - Read errors before retrying.
 - Ask only for missing facts that block the job.
 
