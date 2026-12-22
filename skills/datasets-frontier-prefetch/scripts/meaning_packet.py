@@ -22,8 +22,9 @@ pass. Prints one JSON row per report: report, out, bytes, method (keywords, or k
 Exit 0 when every report got a packet, 1 when one failed, 2 when the input is refused.
 """
 import argparse
+from array import array
 import contextlib
-from collections import Counter
+from collections import Counter, OrderedDict
 import hashlib
 import heapq
 import json
@@ -32,6 +33,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -57,6 +59,8 @@ MODEL_PLACES = (Path.home() / ".cache" / "prefetch",) + tuple(
     Path(p) for p in os.environ.get(MODEL_PLACES_ENV, "").split(os.pathsep) if p.strip())
 DEFAULT_MODELS = ((("bge-small-en-v1.5", "bge-small"), "cls"), (("jina-embeddings-v2-base-code", "jina-code"), "mean"))
 BUCKETS = (64, 128, 256, 512)             # a chunk is padded only to the next of these, not always to 512
+BATCH_REPORTS = 16                        # most reports in one request to a live holder
+BATCH_BYTES = 1_000_000                   # most report text in such a request, and where its answer stops growing
 
 
 # ---- chunks ---------------------------------------------------------------------------------------------------
@@ -171,13 +175,40 @@ def code_words(text):
     return terms + [re.sub(r"(?:ing|ed|s)$", "", w) for w in terms if re.search(r"^.{4,}(?:ing|ed|s)$", w)]
 
 
-class Keywords:
-    """BM25 over the chunks, built once."""
+class TermCounts:
+    """Word counts of recently ranked docs, covering at most `room` characters; the least recently used go first.
+    The key is a digest of the whole doc, path included, so a changed doc never gets old counts. No doc text or
+    query is kept. The counts are shared: never change them."""
+    MOST = 20_000                         # a longer doc is counted afresh each time, so a few cannot push out the rest
 
-    def __init__(self, docs, k1=1.5, b=0.75, tokens=words):
+    def __init__(self, room):
+        self.room, self.kept, self.lock = room, OrderedDict(), threading.Lock()
+
+    def get(self, doc, tokens):
+        if len(doc) > self.MOST:
+            return Counter(tokens(doc))
+        key = tokens, hashlib.blake2b(doc.encode("utf-8", "surrogatepass"), digest_size=16).digest()
+        with self.lock:
+            if key in self.kept:
+                self.kept.move_to_end(key)
+                return self.kept[key][0]
+        counts, cost = Counter(tokens(doc)), len(doc) + 200    # 200: the overhead of even a tiny entry
+        with self.lock:
+            if key not in self.kept:                       # another question may have stored it meanwhile
+                self.kept[key] = counts, cost
+                self.room -= cost
+                while self.room < 0:
+                    self.room += self.kept.popitem(last=False)[1][1]
+        return counts
+
+
+class Keywords:
+    """BM25 over the chunks, built once. term_counts, a TermCounts, may supply the counts of chunks seen before."""
+
+    def __init__(self, docs, k1=1.5, b=0.75, tokens=words, term_counts=None):
         self.tokens = tokens
         self.paths = [d.partition("\n")[0] for d in docs] if tokens is code_words else []
-        self.counts = [Counter(tokens(d)) for d in docs]
+        self.counts = [term_counts.get(d, tokens) if term_counts else Counter(tokens(d)) for d in docs]
         self.sizes = [sum(c.values()) for c in self.counts]
         self.avg = (sum(self.sizes) / len(docs)) if docs else 1.0
         self.df = Counter(w for c in self.counts for w in c)
@@ -193,16 +224,67 @@ class Keywords:
                 f = c.get(w, 0)
                 if f:
                     scores[i] += idf * f * (self.k1 + 1) / (f + self.k1 * (1 - self.b + self.b * self.sizes[i] / self.avg))
-        base = sorted(range(n), key=lambda i: (-scores[i], i))
-        if not self.paths:
-            return base
-        # A matching comment or declaration can precede its implementation.
-        # Rescore only the four leading slots. Leave the rest in keyword order.
-        def adjusted(i):
-            prev = scores[i - 1] if i and self.paths[i] == self.paths[i - 1] else 0
-            return (-(scores[i] + 0.25 * prev), i)
-        top = heapq.nsmallest(4, range(n), key=adjusted)
-        return top + [i for i in base if i not in top]
+        return by_score(scores, self.paths)
+
+
+def by_score(scores, paths):
+    """Chunk numbers by keyword score, best first. paths is empty, or the file of each chunk."""
+    n = len(scores)
+    base = sorted(range(n), key=lambda i: (-scores[i], i))
+    if not paths:
+        return base
+    # A matching comment or declaration can precede its implementation.
+    # Rescore only the four leading slots. Leave the rest in keyword order.
+    def adjusted(i):
+        prev = scores[i - 1] if i and paths[i] == paths[i - 1] else 0
+        return (-(scores[i] + 0.25 * prev), i)
+    top = heapq.nsmallest(4, range(n), key=adjusted)
+    return top + [i for i in base if i not in top]
+
+
+class KeywordTable:
+    """Keywords for changing selections from fixed docs. doc(p) gives doc number p, which is tokenised once, when
+    first selected. No query is kept."""
+
+    def __init__(self, doc, k1=1.5, b=0.75, tokens=words):
+        self.doc, self.k1, self.b, self.tokens = doc, k1, b, tokens
+        self.sizes, self.paths = {}, {}                    # doc number -> its word count, and its path for code_words
+        self.places = {}                                   # word -> doc number, count, doc number, count, ...
+        self.lock = threading.Lock()
+
+    def _add(self, p):
+        doc = self.doc(p)
+        counts = Counter(self.tokens(doc))
+        for w, f in counts.items():
+            places = self.places.get(w)
+            if places is None:
+                places = self.places[w] = array("I")
+            places.extend((p, f))
+        if self.tokens is code_words:
+            self.paths[p] = doc.partition("\n")[0]
+        self.sizes[p] = sum(counts.values())
+
+    def order(self, query, picked):
+        """Exactly Keywords([doc(p) for p in picked]).order(query): the same sums in the same order."""
+        terms, slot, n = sorted(set(self.tokens(query))), {p: i for i, p in enumerate(picked)}, len(picked)
+        scores = [0.0] * n
+        with self.lock:
+            for p in picked:
+                if p not in self.sizes:
+                    self._add(p)
+            sizes = [self.sizes[p] for p in picked]
+            avg = (sum(sizes) / n if n else 0) or 1.0      # 0 only when no doc has a word, so nothing is scored
+            norms = [self.k1 * (1 - self.b + self.b * size / avg) for size in sizes]
+            for w in terms:
+                pairs = iter(self.places.get(w, ()))
+                hits = [(slot[p], f) for p, f in zip(pairs, pairs) if p in slot]
+                if not hits:
+                    continue
+                idf = math.log(1 + (n - len(hits) + 0.5) / (len(hits) + 0.5))
+                for i, f in hits:
+                    scores[i] += idf * f * (self.k1 + 1) / (f + norms[i])
+            paths = [self.paths[p] for p in picked] if self.tokens is code_words else []
+        return by_score(scores, paths)
 
 
 def fuse(*orders, k=60):
@@ -491,6 +573,40 @@ def live_chunks(out):
     return cs, searched
 
 
+def live_batches(reports, most):
+    """The reports read in order, as lists of (index, text or the error that stopped it). A list holds at most
+    `most` reports and BATCH_BYTES of text; a report larger than that is alone in its list."""
+    batch, size = [], 0
+    for index, report in enumerate(reports):
+        cost = 0
+        try:
+            text = code_packet.decode(report.read_bytes())[0].strip()
+            if not text:
+                raise ValueError("the report is empty")
+            cost = len(json.dumps(text)) + 2
+        except (OSError, ValueError) as exc:
+            text = exc
+        if batch and (len(batch) >= most or size + cost > BATCH_BYTES):
+            yield batch
+            batch, size = [], 0
+        batch.append((index, text))
+        size += cost
+    if batch:
+        yield batch
+
+
+def ask_many(live_index, texts, options):
+    """(the holder's answers for the first of these texts, whether to batch again). No answers means the first text
+    must be asked alone through /chunks, where its own error shows."""
+    try:
+        answers = ask_holder(live_index, "/chunks-many", {"reports": texts, **options}).get("answers")
+    except ValueError:
+        return [], False
+    if not isinstance(answers, list) or len(answers) > len(texts) or not all(isinstance(x, dict) for x in answers):
+        return [], False
+    return answers, True
+
+
 def build_live(root, live_index, reports, out_dir, max_bytes, wide_bytes, code_first=False):
     """build_all's rows, ranked by the holder of live_index. ValueError when it is not live or holds another root."""
     from count import bind_root
@@ -507,22 +623,30 @@ def build_live(root, live_index, reports, out_dir, max_bytes, wide_bytes, code_f
         raise ValueError("the holder is in the middle of a refresh; try again when it ends")
     if "changed_files" not in fresh:
         raise ValueError("the holder's answer is broken: no refresh result")
-    rows = []
-    for index, report in enumerate(reports):
-        row = {"index": index, "report": report.name, "ok": False, "method": "keywords+meaning", "ran_on": card, "models": 1}
-        try:
-            text = code_packet.decode(report.read_bytes())[0].strip()
-            if not text:
-                raise ValueError("the report is empty")
-            out = ask_holder(live_index, "/chunks", {"report": text, "max_bytes": max(max_bytes, wide_bytes), "code_first": code_first})
-            cs, searched = live_chunks(out)
-            if not cs:
-                raise ValueError("no implementation files, retry without --code-first" if code_first
-                                 else "the project has no code or prose files")
-            row["ran_on"] = out.get("ran_on", card)
-            rows.append(row | write_packets(out_dir / report.name, text, cs, searched, max_bytes, wide_bytes))
-        except (OSError, ValueError) as exc:
-            rows.append(row | {"error": str(exc)})
+    most = fresh.get("batch_reports")                      # an older holder does not send it: one report a request
+    most = min(most, BATCH_REPORTS) if type(most) is int and most > 0 else 1
+    options = {"max_bytes": max(max_bytes, wide_bytes), "code_first": code_first}
+    rows, batching = [], most > 1
+    for batch in live_batches(reports, most):
+        waiting, answers = [text for _, text in batch if isinstance(text, str)], []
+        for index, text in batch:
+            report = reports[index]
+            row = {"index": index, "report": report.name, "ok": False, "method": "keywords+meaning", "ran_on": card, "models": 1}
+            try:
+                if not isinstance(text, str):
+                    raise text
+                if not answers and batching and len(waiting) > 1:
+                    answers, batching = ask_many(live_index, waiting, options)
+                waiting.pop(0)
+                out = answers.pop(0) if answers else ask_holder(live_index, "/chunks", {"report": text, **options})
+                cs, searched = live_chunks(out)
+                if not cs:
+                    raise ValueError("no implementation files, retry without --code-first" if code_first
+                                     else "the project has no code or prose files")
+                row["ran_on"] = out.get("ran_on", card)
+                rows.append(row | write_packets(out_dir / report.name, text, cs, searched, max_bytes, wide_bytes))
+            except (OSError, ValueError) as exc:
+                rows.append(row | {"error": str(exc)})
     return rows
 
 

@@ -1,7 +1,7 @@
 """Bridge : how an agent reaches a live directory and checks one thing exactly.
 
 Standard library only. It reads LIVE.json in the index folder to find the holder, and asks it. Nothing here opens
-the project: the holder answers from memory, after checking the one file concerned is still the file it indexed.
+the project. The holder searches its index but reads the current file from disk for each confirm request.
 
   bridge.py INDEX status
   bridge.py INDEX confirm PATH LINE "quoted text"     is this text really at this place? yes or no, with the lines

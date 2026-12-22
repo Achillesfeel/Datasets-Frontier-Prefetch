@@ -23,7 +23,7 @@ Expect exit 0 and one row with `"ok": true` and `"method": "keywords"`. Open `de
 
 ## What changed in the benchmark
 
-Twelve implementation questions about the same fixed public source, three runs per method. A hit means the packet included a preselected file, line number and exact source line.
+These earlier measurements use the same fixed public source, twelve implementation questions and three runs per method. The current release adds batched searches and in-memory keyword reuse. A hit means the packet included a preselected file, line number and exact source line.
 
 | Method | Median for 12 questions | Hits at 8 kB | Hits at 24 kB |
 |---|---:|---:|---:|
@@ -64,7 +64,7 @@ python -I -B skills/datasets-frontier-prefetch/scripts/lane.py close demo-lane
 
 Close a lane you own even if a search fails. Expect `"state": "closed"` and, for a held lane, `"holder_stopped": true`. Read `demo-lane/CLOSE.md`. The disk index remains for reuse. Keep it private because it contains source text. [Refresh, compare and close](skills/datasets-frontier-prefetch/references/live-directory.md)
 
-The holder detects an edit by file size and modified time. After an edit that keeps both, it can still return the old text. Read the file itself for anything that matters. [Limits](skills/datasets-frontier-prefetch/references/live-directory.md#limits)
+Search uses an index that can miss edits preserving both size and timestamp. Use `bridge.py confirm` to check the current file on disk, even after such an edit. Restart older holders to pick up this behaviour. [Limits](skills/datasets-frontier-prefetch/references/live-directory.md#limits)
 
 ## Hand the work over
 
@@ -84,4 +84,4 @@ Already using the earlier marketplace? Switch from the earlier `prefetch` plugin
 
 Run `python -m pytest -q tests` from the repo with pytest installed. The tests use local fixtures. Check the skip summary for platform and model requirements.
 
-**1.9.1** · [Skill](skills/datasets-frontier-prefetch/SKILL.md) · [Changelog](CHANGELOG.md) · [Earlier public source](https://github.com/Achillesfeel/prefetch/tree/aa5040fb8cb668f6bb3499e2491892052063fe65) · [MIT licence](LICENSE)
+**1.9.2** · [Skill](skills/datasets-frontier-prefetch/SKILL.md) · [Changelog](CHANGELOG.md) · [Earlier public source](https://github.com/Achillesfeel/prefetch/tree/aa5040fb8cb668f6bb3499e2491892052063fe65) · [MIT licence](LICENSE)

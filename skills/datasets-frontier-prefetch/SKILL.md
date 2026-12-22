@@ -17,7 +17,7 @@ Gather evidence first. A mention of this skill approves no launch, spending, sha
 - Survey a folder with `folder_packet.py`.
 - Count a big tree with `count.py`. A missing hash leaves copy status unverified.
 - Open a reusable RAM index with `lane.py open`. Use it only when `lane.py status` shows `held` and `live` true. With `held` false the lane has a count only. Add `--live-index LANE/index` to the meaning command for repeat searches. Finish a lane with `lane.py close`. See [live directory](references/live-directory.md).
-- Check a finding against the held text with `bridge.py confirm`. The holder detects edits by size and modified time, so read the file itself when an edit may have kept both.
+- Use `bridge.py confirm` to re-read the cited file on disk. The search index can miss edits preserving both size and modified time. Restart older holders before relying on fresh confirmations.
 - Use [local Git](references/local-git.md) for commit subjects in a clone.
 - Batch three or more [GitHub reads](references/github-reads.md) with `prefetch.py`. Stop if `gh auth status` fails.
 
