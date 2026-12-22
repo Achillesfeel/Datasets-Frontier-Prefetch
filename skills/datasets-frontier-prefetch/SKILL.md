@@ -1,5 +1,5 @@
 ---
-name: prefetch
+name: datasets-frontier-prefetch
 description: "Gather the files, code or GitHub data a job needs before work starts. Use to find the code behind a bug, pack known files, understand a folder, count a big tree, recheck a finding or prepare evidence for a checked patch. Skip it for one or two known reads, writing or step-by-step debugging. It prepares evidence and never starts agents."
 ---
 

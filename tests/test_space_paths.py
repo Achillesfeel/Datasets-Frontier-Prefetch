@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "prefetch" / "scripts"
+SCRIPTS = Path(__file__).resolve().parents[1] / "skills" / "datasets-frontier-prefetch" / "scripts"
 BRIDGE = SCRIPTS / "bridge.py"
 sys.path.insert(0, str(SCRIPTS))
 try:

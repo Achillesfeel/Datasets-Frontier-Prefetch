@@ -12,7 +12,7 @@ import unittest
 import unittest.mock
 
 
-script = Path(__file__).resolve().parents[1] / "skills/prefetch/scripts/packet.py"
+script = Path(__file__).resolve().parents[1] / "skills/datasets-frontier-prefetch/scripts/packet.py"
 spec = importlib.util.spec_from_file_location("packet", script)
 packet = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(packet)

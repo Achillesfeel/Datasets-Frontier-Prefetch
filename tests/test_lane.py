@@ -16,7 +16,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-scripts = Path(__file__).resolve().parents[1] / "skills/prefetch/scripts"
+scripts = Path(__file__).resolve().parents[1] / "skills/datasets-frontier-prefetch/scripts"
 sys.path.insert(0, str(scripts))
 spec = importlib.util.spec_from_file_location("lane", scripts / "lane.py")
 lane = importlib.util.module_from_spec(spec)

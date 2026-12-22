@@ -8,7 +8,7 @@ import types
 import unittest
 import unittest.mock
 
-scripts = Path(__file__).resolve().parents[1] / "skills/prefetch/scripts"
+scripts = Path(__file__).resolve().parents[1] / "skills/datasets-frontier-prefetch/scripts"
 sys.path.insert(0, str(scripts))
 stubs = {"embed": types.ModuleType("embed")}
 if importlib.util.find_spec("numpy") is None:

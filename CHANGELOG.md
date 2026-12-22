@@ -1,8 +1,12 @@
 # Changelog
 
+## 1.9.1
+
+Use `datasets-frontier-prefetch` for the plugin and its skill. Repository links, examples and checks now use the Datasets Frontier names. Existing Python file names and job fields still work.
+
 ## 1.9.0
 
-First release in [Frontier-Prefetch](https://github.com/Achillesfeel/Frontier-Prefetch). The public predecessor ended at [1.7.0](https://github.com/Achillesfeel/prefetch/tree/aa5040fb8cb668f6bb3499e2491892052063fe65). The MIT licence and command names carry over.
+First release in [Datasets-Frontier-Prefetch](https://github.com/Achillesfeel/Datasets-Frontier-Prefetch). The public predecessor ended at [1.7.0](https://github.com/Achillesfeel/prefetch/tree/aa5040fb8cb668f6bb3499e2491892052063fe65). The MIT licence and command names carry over.
 
 - Fetch narrow and wide packets from one ranking. Group independent questions and check exact quotes against the current project.
 - Reuse a live index across batches with `--live-index`. Check the root before work, persist removals and release the GPU when idle.

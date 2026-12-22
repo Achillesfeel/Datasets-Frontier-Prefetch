@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-scripts = Path(__file__).resolve().parents[1] / "skills/prefetch/scripts"
+scripts = Path(__file__).resolve().parents[1] / "skills/datasets-frontier-prefetch/scripts"
 sys.path.insert(0, str(scripts))
 spec = importlib.util.spec_from_file_location("count", scripts / "count.py")
 count = importlib.util.module_from_spec(spec)

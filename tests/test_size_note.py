@@ -12,7 +12,7 @@ import sys
 import tempfile
 import unittest
 
-scripts = Path(__file__).resolve().parents[1] / "skills/prefetch/scripts"
+scripts = Path(__file__).resolve().parents[1] / "skills/datasets-frontier-prefetch/scripts"
 sys.path.insert(0, str(scripts))
 
 

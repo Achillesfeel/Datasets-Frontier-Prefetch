@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-script = Path(__file__).resolve().parents[1] / "skills/prefetch/scripts/prefetch.py"
+script = Path(__file__).resolve().parents[1] / "skills/datasets-frontier-prefetch/scripts/prefetch.py"
 spec = importlib.util.spec_from_file_location("ghb", script)
 batch = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(batch)

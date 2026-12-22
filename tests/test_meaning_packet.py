@@ -10,7 +10,7 @@ import tempfile
 import unittest
 import unittest.mock
 
-scripts = Path(__file__).resolve().parents[1] / "skills/prefetch/scripts"
+scripts = Path(__file__).resolve().parents[1] / "skills/datasets-frontier-prefetch/scripts"
 sys.path.insert(0, str(scripts))
 spec = importlib.util.spec_from_file_location("meaning_packet", scripts / "meaning_packet.py")
 mp = importlib.util.module_from_spec(spec)

@@ -16,7 +16,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-BRIDGE = Path(__file__).resolve().parents[1] / "skills" / "prefetch" / "scripts" / "bridge.py"
+BRIDGE = Path(__file__).resolve().parents[1] / "skills" / "datasets-frontier-prefetch" / "scripts" / "bridge.py"
 TEXT = "go here → then there — done"
 ANSWERS = {
     "/confirm": {"confirmed": True, "on_that_exact_line": True, "note": "ok", "lines": [[3, TEXT]]},

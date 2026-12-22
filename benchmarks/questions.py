@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "skills/prefetch/scripts"
+SCRIPTS = Path(__file__).resolve().parents[1] / "skills/datasets-frontier-prefetch/scripts"
 CASES = [
     ("Where does a rate limited request honour the retry delay?", "prefetch.py", "delay = min(int(found"),
     ("How are several pages of issues combined into one list?", "prefetch.py", "return [item for d in docs"),
@@ -37,7 +37,7 @@ def command(script, *args, **options):
 def score(directory, root):
     found = 0
     for i, (_, filename, match) in enumerate(CASES):
-        rel = "skills/prefetch/scripts/" + filename
+        rel = "skills/prefetch/scripts/" + filename  # Pinned historical input, not the installed skill.
         lines = (root / rel).read_text(encoding="utf-8").splitlines()
         target = [(n, line) for n, line in enumerate(lines, 1) if match in line]
         if len(target) != 1:
