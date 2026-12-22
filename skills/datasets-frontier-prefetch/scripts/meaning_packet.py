@@ -74,18 +74,21 @@ def implementation(rel):
             and not path.name.startswith("test_") and not path.stem.endswith(("_test", ".test", ".spec")))
 
 
-def chunks(root, code_first=False):
-    """Pieces of every code and prose file in the project: (relative path, first line, last line, text)."""
+def chunks(root, code_first=False, skip=()):
+    """Pieces of every code and prose file in the project: (relative path, first line, last line, text). The files in
+    skip, as relative paths, and packets this script wrote are left out."""
     texts = folder_packet.scan(root)[0]
     if code_first:
         texts = [(rel, n) for rel, n in texts if implementation(rel)]
     out = []
     for rel, size in sorted(texts):
-        if Path(rel).suffix.lower() not in CODE or size > MAX_FILE_BYTES:
+        if Path(rel).suffix.lower() not in CODE or size > MAX_FILE_BYTES or rel in skip:
             continue
         try:
             text = code_packet.decode((Path(root) / rel).read_bytes())[0]
         except OSError:
+            continue
+        if text.startswith(MARKER):
             continue
         out.extend((rel, a, b, body) for a, b, body, _ in file_chunks(text))
     return out
@@ -143,29 +146,31 @@ def render(picked, limit, head="", query=""):
     out of a later chunk; lines of a chunk that was passed over are not in it, so a neighbour still shows them."""
     text = head + HEADING
     size = len(text.encode("utf-8"))
-    blocks, skipped, shown = [], 0, {}
+    if size >= limit:
+        return ""
+    blocks, skipped, shown, terms = [], 0, {}, None
     for rel, a, b, body in (run for chunk in picked for run in unseen(chunk, shown.get(chunk[0], ()))):
         block = f"\n### {rel} lines {a}-{b}\n" + "\n".join(
             f"{a + i:5}  {code_packet.clip(s)}" for i, s in enumerate(body.split("\n"))) + "\n"
         cost = len(block.encode("utf-8"))
         if size + cost > limit:
-            if blocks:
-                skipped += 1
-                if skipped >= SKIPS:
-                    break
-                continue
-            # Keep the highest-ranked evidence, even if 40 dense lines do not fit.
-            lines = body.split("\n")
-            terms = set(code_words(query))
-            centre = max(range(len(lines)), key=lambda i: len(terms.intersection(code_words(lines[i]))))
-            for width in range(len(lines) - 1, 0, -1):
-                lo = min(max(centre - width // 2, 0), len(lines) - width)
-                short = f"\n### {rel} lines {a + lo}-{a + lo + width - 1}\n" + "\n".join(
-                    f"{a + i:5}  {code_packet.clip(lines[i])}" for i in range(lo, lo + width)) + "\n"
-                if size + len(short.encode("utf-8")) <= limit:
-                    return text + short
-            if size >= limit:
-                return ""
+            if not blocks:
+                # Keep the highest-ranked evidence, even if 40 dense lines do not fit.
+                lines = body.split("\n")
+                terms = set(code_words(query)) if terms is None else terms
+                centre = max(range(len(lines)), key=lambda i: len(terms.intersection(code_words(lines[i]))))
+
+                def short(width):
+                    lo = min(max(centre - width // 2, 0), len(lines) - width)
+                    return f"\n### {rel} lines {a + lo}-{a + lo + width - 1}\n" + "\n".join(
+                        f"{a + i:5}  {code_packet.clip(lines[i])}" for i in range(lo, lo + width)) + "\n"
+                # Every wider cut holds the centre line, so when that line alone does not fit none does.
+                if len(lines) > 1 and size + len(short(1).encode("utf-8")) <= limit:
+                    return text + next(cut for cut in map(short, range(len(lines) - 1, 0, -1))
+                                       if size + len(cut.encode("utf-8")) <= limit)
+            skipped += 1
+            if skipped >= SKIPS:
+                break
             continue
         blocks.append(block)
         shown.setdefault(rel, set()).update(range(a, b + 1))
@@ -175,10 +180,18 @@ def render(picked, limit, head="", query=""):
 
 # ---- keywords (always available) ------------------------------------------------------------------------------
 
+WORD = re.compile(r"[^\W\d]\w+")           # letters of any alphabet
+PARTS = re.compile(r"_|(?<=[a-z])(?=[A-Z])")
+
+
 def words(text):
     out = []
-    for w in re.findall(r"[A-Za-z_][A-Za-z0-9_]+", text):
-        out += [p.lower() for p in re.split(r"_|(?<=[a-z])(?=[A-Z])", w) if len(p) > 2]
+    for w in WORD.findall(text):
+        if "_" not in w and w.islower():      # most words: nothing to split
+            if len(w) > 2:
+                out.append(w)
+        else:
+            out += [p.lower() for p in PARTS.split(w) if len(p) > 2]
     return out
 
 
@@ -186,9 +199,13 @@ QUESTION_WORDS = frozenset("where does what why how are the will when must for a
                           "then one this our each two more can these you whose has have after same into again".split())
 
 
+ENDINGS = ("ing", "ed", "s")
+
+
 def code_words(text):
     terms = [w for w in words(text) if w not in QUESTION_WORDS]
-    return terms + [re.sub(r"(?:ing|ed|s)$", "", w) for w in terms if re.search(r"^.{4,}(?:ing|ed|s)$", w)]
+    return terms + [w[:-len(end)] for w in terms if w.endswith(ENDINGS)
+                    for end in ENDINGS if w.endswith(end) and len(w) >= 4 + len(end)]
 
 
 class TermCounts:
@@ -230,7 +247,8 @@ class Keywords:
         self.df = Counter(w for c in self.counts for w in c)
         self.k1, self.b = k1, b
 
-    def order(self, query):
+    def order(self, query, matched=False):
+        """Every chunk number, best first; with matched, only those that share a word with the query."""
         n, scores = len(self.counts), [0.0] * len(self.counts)
         for w in sorted(set(self.tokens(query))):
             if w not in self.df:
@@ -240,13 +258,14 @@ class Keywords:
                 f = c.get(w, 0)
                 if f:
                     scores[i] += idf * f * (self.k1 + 1) / (f + self.k1 * (1 - self.b + self.b * self.sizes[i] / self.avg))
-        return by_score(scores, self.paths)
+        return by_score(scores, self.paths, matched)
 
 
-def by_score(scores, paths):
-    """Chunk numbers by keyword score, best first. paths is empty, or the file of each chunk."""
+def by_score(scores, paths, matched=False):
+    """Chunk numbers by keyword score, best first. paths is empty, or the file of each chunk. matched leaves out the
+    chunks that score nothing, whose order is only the order of the files."""
     n = len(scores)
-    base = sorted(range(n), key=lambda i: (-scores[i], i))
+    base = sorted((i for i in range(n) if scores[i] > 0 or not matched), key=lambda i: (-scores[i], i))
     if not paths:
         return base
     # A matching comment or declaration can precede its implementation.
@@ -255,6 +274,8 @@ def by_score(scores, paths):
         prev = scores[i - 1] if i and paths[i] == paths[i - 1] else 0
         return (-(scores[i] + 0.25 * prev), i)
     top = heapq.nsmallest(4, range(n), key=adjusted)
+    if matched:
+        top = [i for i in top if adjusted(i)[0] < 0]
     return top + [i for i in base if i not in top]
 
 
@@ -303,12 +324,16 @@ class KeywordTable:
         return by_score(scores, paths)
 
 
-def fuse(*orders, k=60):
-    """Reciprocal rank fusion: a chunk ranked high by both methods beats one ranked top by a single method."""
+def fuse(*orders, k=60, count=0):
+    """Reciprocal rank fusion: a chunk ranked high by both methods beats one ranked top by a single method.
+    With count, the chunks 0 to count - 1 that an order leaves out are tied after the rest and share the middle rank."""
     score = Counter()
     for order in orders:
         for rank, i in enumerate(order):
             score[int(i)] += 1.0 / (k + rank)
+        if len(order) < count:
+            for i in set(range(count)).difference(order):
+                score[i] += 1.0 / (k + (len(order) + count - 1) / 2)
     return sorted(score, key=lambda i: (-score[i], i))
 
 
@@ -407,7 +432,8 @@ class Embedder:
         ids = [e.ids for e in self.tok.encode_batch(list(texts))]
         out = None
         for length, where in plan([len(r) for r in ids], self.budget):
-            rows = max(1, self.budget // length)              # every call of a length is full: each shape compiles once
+            # On a card every call of a length is full: each shape compiles once. The processor would only do idle work.
+            rows = len(where) if self.device == "cpu" else max(1, self.budget // length)
             arr = np.full((rows, length), self.pad, dtype=np.int64)
             mask = np.zeros((rows, length), dtype=np.int64)
             for r, i in enumerate(where):
@@ -443,6 +469,17 @@ class Embedder:
             else:                                 # an ONNX model may keep its weights in a file of any name
                 parts.append((path.name, path.stat().st_size, path.stat().st_mtime_ns))
         return repr(parts)
+
+
+def replace_file(tmp, path):
+    for left in range(19, -1, -1):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:               # on Windows another run or a virus scanner may hold it for a moment
+            if not left:
+                raise
+            time.sleep(0.05)
 
 
 class VectorCache:
@@ -491,16 +528,10 @@ class VectorCache:
             with open(tmp, "wb") as fh:
                 np.savez(fh, keys=np.frombuffer(b"".join(order), np.uint8).reshape(-1, 16),
                          vecs=np.stack([kept[k] for k in order]).astype(np.float32))
-            for left in range(19, -1, -1):
-                try:
-                    os.replace(tmp, path)
-                    break
-                except PermissionError:           # on Windows another run or a virus scanner may hold it for a moment
-                    if not left:
-                        raise
-                    time.sleep(0.05)
+            replace_file(tmp, path)
         except OSError as exc:
             self.unsaved = f"the vector cache was not saved: {type(exc).__name__}"
+        finally:                              # also when the run is interrupted
             with contextlib.suppress(OSError):
                 tmp.unlink()
 
@@ -553,7 +584,7 @@ def fastest(given, pool, fresh=False):
     if not fresh:
         try:
             saved = json.loads(keep.read_text(encoding="utf-8"))
-            if saved.get("runtime") == ort.__version__ and saved.get("fastest") in devices():
+            if isinstance(saved, dict) and saved.get("runtime") == ort.__version__ and saved.get("fastest") in devices():
                 return saved["fastest"], saved.get("chunks_per_second", {})
         except (OSError, ValueError):
             pass
@@ -566,7 +597,9 @@ def fastest(given, pool, fresh=False):
             cards_over = cards_over or d.startswith("dml:")   # graphics devices are numbered without gaps
         else:
             speeds[d] = s
-    best = max(speeds, key=speeds.get) if speeds else "cpu"
+    if not speeds:                            # not even the processor: no choice to keep, so the next run times again
+        return "cpu", speeds
+    best = max(speeds, key=speeds.get)
     try:
         keep.write_text(json.dumps({"runtime": ort.__version__, "fastest": best, "chunks_per_second": speeds}), encoding="utf-8")
     except OSError:
@@ -576,15 +609,12 @@ def fastest(given, pool, fresh=False):
 
 # ---- the job --------------------------------------------------------------------------------------------------
 
-def rank(kw, text, embedders, vecs, count):
-    order = kw.order(text)
-    if vecs:
-        orders = [order]
-        for e, v in zip(embedders, vecs):
-            q = e.embed([text])[0]
-            orders.append(sorted(range(count), key=lambda i: (-float(v[i] @ q), i)))
-        order = fuse(*orders)
-    return order
+def rank(kw, text, vecs, queries, count):
+    """vecs and queries: for each model, the vectors of the chunks and of the report."""
+    if not vecs:
+        return kw.order(text)
+    meaning = [sorted(range(count), key=lambda i: (-float(v[i] @ q), i)) for v, q in zip(vecs, queries)]
+    return fuse(kw.order(text, matched=True), *meaning, count=count)
 
 
 NO_FIT = "report and code do not fit, shorten the report or increase --max-bytes"
@@ -608,28 +638,57 @@ def write_packets(first, text, selected, count, max_bytes, wide_bytes):
     bodies = [render(chunks, limit, head, text) for (_, limit), chunks in zip(targets, tee(selected, len(targets)))]
     if not all(bodies):
         raise ValueError(NO_FIT)
-    for (path, _), body in zip(targets, bodies):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(body, encoding="utf-8", newline="\n")
+    ready = []
+    try:
+        for (path, _), body in zip(targets, bodies):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"packet.{os.getpid()}.tmp")
+            ready.append((tmp, path))
+            tmp.write_text(body, encoding="utf-8", newline="\n")
+        for tmp, path in reversed(ready):     # the main packet last, so a failed row leaves no new one
+            replace_file(tmp, path)
+    finally:
+        for tmp, _ in ready:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
     return {"ok": True, "out": str(targets[0][0]), "bytes": len(bodies[0].encode("utf-8")),
             "chunks_in_project": count}
 
 
 def build_all(root, reports, out_dir, max_bytes, wide_bytes, embedders=None, note="", code_first=False, cache=None):
     """embedders: none, one, or several models; each adds one ranking to the merge. The project is embedded when the
-    first report that can get a packet needs it, or never. cache: a VectorCache of earlier runs' vectors."""
-    cs = chunks(root, code_first)
+    first report that can get a packet needs it, or never. cache: a VectorCache of earlier runs' vectors. A model that
+    fails while it runs is left out from then on, with a note, as one that does not load is."""
+    top = Path(root).resolve()
+    cs = chunks(root, code_first, {p.relative_to(top).as_posix() for p in (Path(r).resolve() for r in reports) if p.is_relative_to(top)})
     docs = [as_doc(c) for c in cs]
     kw = Keywords(docs, tokens=code_words if code_first else words)
-    embedders = [] if not embedders or not docs else embedders if isinstance(embedders, (list, tuple)) else [embedders]
+    embedders = [] if not embedders or not docs else list(embedders) if isinstance(embedders, (list, tuple)) else [embedders]
     vecs = None
-    method = "keywords+meaning" if embedders else "keywords"
     rows = []
+
+    def ranking():
+        return {"method": "keywords+meaning" if embedders else "keywords", "ran_on": embedders[0].device if embedders else "cpu",
+                "models": len(embedders)} | ({"note": note} if note else {})
+
+    def matches(text):
+        return any(w in kw.df for w in kw.tokens(text) if w not in QUESTION_WORDS)
+
+    def each_model(job):
+        """job(embedder) for each model still in use; one that raises is dropped."""
+        nonlocal note
+        out = []
+        for e in list(embedders):
+            try:
+                out.append(job(e))
+            except Exception as exc:
+                if vecs:
+                    del vecs[len(out)]
+                embedders.remove(e)
+                note = "; ".join(x for x in (note, f"a model failed on {e.device}: {type(exc).__name__}") if x)
+        return out
     for index, report in enumerate(reports):
-        row = {"index": index, "report": report.name, "ok": False, "method": method,
-               "ran_on": embedders[0].device if embedders else "cpu", "models": len(embedders)}
-        if note:
-            row["note"] = note
+        row = {"index": index, "report": report.name, "ok": False} | ranking()
         try:
             text = code_packet.decode(report.read_bytes())[0].strip()
         except OSError as exc:
@@ -639,10 +698,11 @@ def build_all(root, reports, out_dir, max_bytes, wide_bytes, embedders=None, not
             why = "no implementation files, retry without --code-first" if code_first else "the project has no code or prose files"
             rows.append(row | {"error": "the report is empty" if not text else why})
             continue
-        if not embedders and not any(w in kw.df for w in code_words(text)):
-            # Keywords alone and no word of the report in the project: chunk order would be unrelated code.
-            rows.append(row | {"no_match": True, "error": "no matching implementation keywords, supply a symbol or retry without --code-first"
-                               if code_first else "no matching keywords in the project, supply a symbol or a word from the code"})
+        # Keywords alone and no word of the report in the project: chunk order would be unrelated code.
+        no_match = {"no_match": True, "error": "no matching implementation keywords, supply a symbol or retry without --code-first"
+                    if code_first else "no matching keywords in the project, supply a symbol or a word from the code"}
+        if not embedders and not matches(text):
+            rows.append(row | no_match)
             continue
         try:
             packet_plan(out_dir / report.name, text, max_bytes, wide_bytes)
@@ -650,8 +710,13 @@ def build_all(root, reports, out_dir, max_bytes, wide_bytes, embedders=None, not
             rows.append(row | {"error": str(exc)})
             continue
         if vecs is None:
-            vecs = [cache.embed(e, docs) if cache else e.embed(docs) for e in embedders]
-        order = rank(kw, text, embedders, vecs, len(cs))
+            vecs = each_model(lambda e: cache.embed(e, docs) if cache else e.embed(docs))
+        queries = each_model(lambda e: e.embed([text])[0])
+        row |= ranking()
+        if not embedders and not matches(text):
+            rows.append(row | no_match)
+            continue
+        order = rank(kw, text, vecs, queries, len(cs))
         try:
             selected = (cs[i] for i in order)
             if code_first:
@@ -663,7 +728,7 @@ def build_all(root, reports, out_dir, max_bytes, wide_bytes, embedders=None, not
         for row in rows:
             row["vectors"] = {"embedded": cache.embedded, "reused": cache.reused}
             if cache.unsaved:
-                row["note"] = "; ".join(x for x in (note, cache.unsaved) if x)
+                row["note"] = "; ".join(x for x in (row.get("note"), cache.unsaved) if x)
     return rows
 
 
@@ -835,7 +900,7 @@ def main(argv=None):
         use = will_use(models)
         print(json.dumps([probe(d, pool, use) for d, pool in models] if len(models) > 1 else probe(*models[0], use), indent=1))
         return 0
-    batch = BATCHES.get(a.batch) or (int(a.batch) if a.batch.isdigit() else 0)
+    batch = BATCHES.get(a.batch) or (int(a.batch) if a.batch.isdecimal() and len(a.batch) < 10 else 0)
     if not a.root or not a.out_dir or not (a.reports_dir or a.report):
         ap.error("give --root, --out-dir and either --reports-dir or --report")
     if not Path(a.root).is_dir():
@@ -857,6 +922,8 @@ def main(argv=None):
         except (OSError, ValueError) as exc:
             ap.error(str(exc))
         return finish(rows, a.jsonl)
+    if not re.fullmatch(r"auto|cpu|cuda|dml:[0-9]+", a.device):
+        ap.error(f"--device takes auto, cpu, cuda or dml:N, not {a.device}")
     if a.vector_cache is not None:
         if not a.vector_cache.strip():
             ap.error("--vector-cache is empty, perhaps from an unset variable; name a folder outside the project")

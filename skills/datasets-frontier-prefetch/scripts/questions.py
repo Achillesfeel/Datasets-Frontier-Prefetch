@@ -1,12 +1,14 @@
 """Group independent meaning packets from one project, then check the returned quotes locally.
 This script never launches a model. Use a fresh output folder and a single trust boundary."""
 import argparse
+import ast
 import hashlib
 import json
 import math
 from pathlib import Path
 import re
 import sys
+import warnings
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import packet
@@ -115,6 +117,10 @@ COMMENT = ("//", "/*", '"""', "'''")
 # Languages where a leading # starts a comment. Elsewhere it is code: #include, #if, Rust #[attributes].
 HASH_COMMENT = frozenset((".py", ".pyi", ".pyw", ".sh", ".bash", ".zsh", ".rb", ".pl", ".pm", ".r", ".ps1", ".psm1", ".yml", ".yaml",
                           ".toml", ".cfg", ".ini", ".conf", ".mk", ".cmake", ".tcl", ".ex", ".exs", ".jl", ".nim", ".gd", ".tf"))
+LINE_COMMENT = {".sql": "--", ".lua": "--", ".hs": "--", ".clj": ";", ".erl": "%"}
+BLOCK_COMMENT = frozenset((".c", ".cc", ".cjs", ".cpp", ".cs", ".css", ".cxx", ".dart", ".go", ".gradle", ".h", ".hh", ".hpp", ".java",
+                           ".js", ".jsx", ".kt", ".kts", ".less", ".m", ".mjs", ".mm", ".php", ".proto", ".rs", ".scala", ".scss",
+                           ".sql", ".svelte", ".swift", ".tf", ".ts", ".tsx", ".vue"))
 
 
 def shown_in(body, rel, line, quote):
@@ -129,11 +135,45 @@ def shown_in(body, rel, line, quote):
         for blk in section.split("\n### ")[1:])
 
 
-def comment(rel, quote):
-    text = quote.strip()
-    if text.startswith("#"):                # a shebang or an attribute is code in every language
-        return Path(rel).suffix.lower() in HASH_COMMENT and not text.startswith(("#!", "#["))
-    return text.startswith(COMMENT)
+def in_docstring(lines, line):
+    """True for a line that holds nothing but part of a Python string standing alone as a statement."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse("\n".join(lines).replace("\r", " "))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+                and node.lineno <= line <= node.end_lineno):
+            raw = lines[line-1].encode("utf8")
+            before = raw[:node.col_offset] if line == node.lineno else b""
+            after = raw[node.end_col_offset:] if line == node.end_lineno else b""
+            return not before.strip() and not after.partition(b"#")[0].strip()
+    return False
+
+
+def in_block(lines, line):
+    """True inside a /* */ comment that opened at the start of an earlier line. One opened after code is not looked
+    for: "/*" can sit in a string, and code must not be taken for a comment."""
+    if lines[line-1].partition("*/")[2].strip():
+        return False                        # code follows the end of the comment
+    for text in reversed(lines[:line-1]):
+        if "*/" in text:
+            return False
+        if text.lstrip().startswith("/*"):
+            return True
+    return False
+
+
+def comment(rel, quote, lines=(), line=1):
+    """True for a comment or docstring line. The file's lines show whether it sits inside a longer one."""
+    text, kind = quote.strip(), Path(rel).suffix.lower()
+    if text.startswith("#") and kind in HASH_COMMENT:
+        return not (line == 1 and text.startswith("#!"))    # a shebang is code
+    return bool(text.startswith(COMMENT) or kind in LINE_COMMENT and text.startswith(LINE_COMMENT[kind])
+            or lines and kind in BLOCK_COMMENT and in_block(lines, line)
+            or lines and kind in (".py", ".pyi", ".pyw") and in_docstring(lines, line))
 
 
 def verify(root, body, reply):
@@ -154,7 +194,7 @@ def verify(root, body, reply):
     if source.strip() != quote.strip() and not (len(source) > packet.MAX_LINE_CHARS and quote.strip() in (
             packet.clip(source).strip(), source[:packet.MAX_LINE_CHARS].strip())):
         return False
-    return "non_code" if not meaning_packet.implementation(safe) or comment(safe, quote) else True
+    return "non_code" if not meaning_packet.implementation(safe) or comment(safe, quote, lines, line) else True
 
 
 def parse_group(raw, expected):
@@ -217,7 +257,7 @@ def check_input(args, tasks, steps, text):
 def check(args):
     groups = load_manifest(read(args.job, "manifest.json"))
     answers = args.job / "out"
-    launches = [loads(s) for s in read(answers, "results.jsonl").splitlines() if s.strip()]
+    launches = [loads(s) for s in read(answers, "results.jsonl").split("\n") if s.strip()]
     latest, succeeded, mismatched = {}, {}, set()
     for launch in launches:
         if (not isinstance(launch, dict) or not isinstance(launch.get("answer"), str)

@@ -91,7 +91,8 @@ class FixTests(unittest.TestCase):
         code, out, _ = cli(batch, ["user"], lambda cmd, **k: cp(cmd, 0, b""))
         r = rows(out)[0]
         self.assertEqual((r["ok"], r["data"]), (True, None))
-        code2, out2, _ = cli(batch, ["--jq", ".x", "user"], lambda cmd, **k: cp(cmd, 0, b"<!DOCTYPE html><html><body>proxy</body></html>"))
+        # Without --jq: gh applies --jq to JSON only, so a proxy page can never come back as filtered output.
+        code2, out2, _ = cli(batch, ["user"], lambda cmd, **k: cp(cmd, 0, b"<!DOCTYPE html><html><body>proxy</body></html>"))
         self.assertEqual((code2, rows(out2)[0]["ok"]), (1, False))
         code3, out3, _ = cli(batch, ["user"], lambda cmd, **k: cp(cmd, 0, b"  <html>x</html>"))
         self.assertEqual((code3, rows(out3)[0]["ok"]), (1, False))

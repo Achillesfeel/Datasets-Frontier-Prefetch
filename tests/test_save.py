@@ -219,6 +219,10 @@ class SmallShardTests(unittest.TestCase):
         atexit.unregister(s.close)
         return s
 
+    def no_sync(self):
+        """For long runs of edits in tests about a killed process or the shard count: only a power cut needs the sync."""
+        return mock.patch.object(save.os, "fsync", lambda fd: None)
+
     def edit(self, s, i, rows=1):
         """One small re-index as holder.py does it: queue the new chunks, then write them at once."""
         names = [f"h{i}-{k}" for k in range(rows)]
@@ -241,16 +245,17 @@ class SmallShardTests(unittest.TestCase):
     def test_repeated_small_writes_keep_the_shard_count_bounded(self):
         """300 edits: 300 shards and 900 files before, at most 15 shards and 45 files now."""
         s, most = self.open(), 0
-        for i in range(300):
-            self.edit(s, i)
-            most = max(most, len(s.manifest["shards"]))
+        with self.no_sync():
+            for i in range(300):
+                self.edit(s, i)
+                most = max(most, len(s.manifest["shards"]))
         self.assertLess(most, 16, f"{most} shards after 300 small writes")
         self.assertEqual(len(self.files()), 3 * len(s.manifest["shards"]))
         self.check(s)
         self.assertEqual(self.open().done, s.done)
 
     def test_merged_shards_fill_up_and_are_then_left_alone(self):
-        with mock.patch.object(save, "SHARD_ROWS", 64):
+        with mock.patch.object(save, "SHARD_ROWS", 64), self.no_sync():
             s = self.open()
             for i in range(300):
                 self.edit(s, i, rows=1 + i % 5)
@@ -260,7 +265,7 @@ class SmallShardTests(unittest.TestCase):
 
     def test_an_index_with_many_small_shards_is_merged_at_the_next_write(self):
         s = self.open()
-        with mock.patch.object(save, "MERGE_AT", 10 ** 9):           # what an earlier version left
+        with mock.patch.object(save, "MERGE_AT", 10 ** 9), self.no_sync():           # what an earlier version left
             for i in range(200):
                 self.edit(s, i)
         self.assertEqual(len(s.manifest["shards"]), 200)
@@ -276,8 +281,9 @@ class SmallShardTests(unittest.TestCase):
         for step in range(1, 200):
             folder = self.dir / str(step)
             s, self.want = self.open(folder), []
-            for i in range(15):
-                self.edit(s, i)
+            with self.no_sync():
+                for i in range(15):
+                    self.edit(s, i)
             left = [step]
 
             def tick(real):

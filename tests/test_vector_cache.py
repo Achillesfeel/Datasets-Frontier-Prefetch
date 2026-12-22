@@ -77,7 +77,7 @@ class Base(unittest.TestCase):
                 unittest.mock.patch.object(mp, "missing_parts", return_value=[]):
             try:
                 code = mp.main(["--root", str(self.root), "--report", str(report or self.report), "--out-dir", str(self.base / out),
-                                "--device", "fake", "--jsonl", *(x for m in models for x in ("--model-dir", m)), *more])
+                                "--device", "cuda", "--jsonl", *(x for m in models for x in ("--model-dir", m)), *more])
             except SystemExit as exc:
                 return exc.code, None, None
         packet = self.base / out / "a.md"
@@ -182,7 +182,13 @@ class VectorCache(Base):
             self.assertEqual(self.main("three", *flag, models=("one",))[1]["vectors"]["embedded"], 0)
 
     def test_a_cache_that_cannot_be_saved_still_gives_the_packet_and_a_note(self):
-        with unittest.mock.patch.object(mp.os, "replace", side_effect=OSError("disk full")):
+        real = os.replace
+
+        def full(src, dst):                       # packets are put in place with os.replace too, and those must work
+            if str(dst).endswith(".npz"):
+                raise OSError("disk full")
+            real(src, dst)
+        with unittest.mock.patch.object(mp.os, "replace", side_effect=full):
             code, row, packet = self.main("one", "--vector-cache", str(self.cache), models=("one",))
         self.assertEqual(code, 0)
         self.assertIn("vector cache was not saved", row["note"])
@@ -214,7 +220,7 @@ class VectorCache(Base):
                 unittest.mock.patch.object(mp, "Embedder", side_effect=AssertionError("a model was loaded")), \
                 unittest.mock.patch.object(mp, "missing_parts", return_value=[]), self.assertRaises(SystemExit) as stop:
             mp.main(["--root", str(self.root), "--report", str(self.report), "--out-dir", str(self.out),
-                     "--device", "fake", "--model-dir", "one", "--vector-cache", value])
+                     "--device", "cuda", "--model-dir", "one", "--vector-cache", value])
         self.assertEqual(stop.exception.code, 2)
         self.assertIn(why, said.getvalue())
         self.assertEqual(sorted(self.base.rglob("*")), before)

@@ -13,10 +13,12 @@ It listens on this computer only, needs the token from LIVE.json, changes nothin
 that looks like a secret. Use bridge.py to talk to it.
 """
 import argparse
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import secrets
+import socket
 import sys
 import threading
 import time
@@ -202,7 +204,7 @@ class Held:
 
     def _reindex(self, rels):
         """Re-read these files, embed chunks never seen, update RAM and the SSD copy. Returns how many chunks were new."""
-        new_h, new_t, records = [], [], []
+        new_h, new_t, records, met = [], [], [], set()
         for rel in rels:
             p = self.root / rel
             try:
@@ -211,7 +213,8 @@ class Held:
             except OSError:
                 continue
             for a, b, body, h in cs:
-                if h not in self.row and h not in new_h:
+                if h not in self.row and h not in met:
+                    met.add(h)
                     new_h.append(h)
                     new_t.append(f"{rel}\n{body}")
             records.append({"p": rel, "s": st.st_size, "m": st.st_mtime_ns, "c": [[c[0], c[1], c[3]] for c in cs]})
@@ -256,8 +259,8 @@ class Held:
         self.refreshing = True
         t = time.perf_counter()
         try:
-            seen, changed = set(), []
-            for rel, size, mtime, secret in count.walk(str(self.root), prune=mp.folder_packet.packet.SKIP_FOLDERS):
+            seen, changed, skipped = set(), [], Counter()
+            for rel, size, mtime, secret in count.walk(str(self.root), prune=mp.folder_packet.packet.SKIP_FOLDERS, skipped=skipped):
                 if secret or Path(rel).suffix.lower() not in mp.CODE or size > mp.MAX_FILE_BYTES or size == 0:
                     continue
                 if any(part in mp.folder_packet.packet.SKIP_FOLDERS for part in rel.split("/")[:-1]):
@@ -266,8 +269,13 @@ class Held:
                 r = self.files.get(rel)
                 if not r or (r["s"], r["m"]) != (size, mtime):
                     changed.append(rel)
+            if skipped["inaccessible"] and not self.root.is_dir():
+                raise OSError("the project folder cannot be reached; the index is kept as it was")
             with self.lock:
                 gone = [rel for rel in self.files if rel not in seen]
+            if skipped["inaccessible"]:                    # a folder that could not be listed does not show its files are gone
+                gone = [rel for rel in gone if not self.may_remain(rel)]
+            with self.lock:
                 self.saver.remove_files(gone)
                 for rel in gone:
                     self._set_file({"p": rel, "deleted": True})
@@ -281,6 +289,18 @@ class Held:
             self.refreshing = False
             self.refresh_lock.release()
 
+    def may_remain(self, rel):
+        """True unless this indexed file is known to be missing, or to be one a refresh would no longer index."""
+        if self.readable(rel):
+            return True
+        try:
+            (self.root / rel).stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return True
+        return False
+
     def readable(self, rel):
         """May the holder read this path? Only what a refresh would index: inside the root, no secret name or folder,
         a code or text type, not too big. Anything else is refused before the disk is touched."""
@@ -291,8 +311,10 @@ class Held:
             return False
         if mp.code_packet.secret_path(parts) or mp.code_packet.looks_secret(parts[-1]):
             return False
-        if any(p.lower() in {s.lower() for s in mp.folder_packet.packet.SKIP_FOLDERS} for p in parts[:-1]) or Path(rel).suffix.lower() not in mp.CODE:
+        if Path(rel).suffix.lower() not in mp.CODE:
             return False
+        if rel not in self.files and any(p.lower() in mp.folder_packet.packet.SKIP_FOLDERS for p in parts[:-1]):
+            return False                                   # an indexed file is in a folder such as Venv, which no refresh skips
         p = (self.root / rel).resolve()
         if not p.is_relative_to(self.root.resolve()) or p != self.root.resolve() / rel:
             return False
@@ -301,12 +323,25 @@ class Held:
         except OSError:
             return False
 
+    def refusal(self, rel):
+        """Why readable() said no. Only for an indexed file does it say whether the file is there."""
+        if rel in self.files and not os.path.lexists(self.root / rel):
+            return "the file is not on disk"
+        return "not an indexed text file, and not one the holder may read"
+
+    def spelled(self, rel):
+        """This path as the disk spells it: Windows opens SRC/Main.py as src/main.py, which must not get a second record."""
+        rel = rel.replace("\\", "/")
+        if rel in self.files or not self.readable(rel):
+            return rel
+        return (self.root / rel).resolve().relative_to(self.root.resolve()).as_posix()
+
     def current(self, rel):
         """True when the file on disk is the one that was indexed. A changed file is re-read first; a file not yet
         indexed is read only when a refresh would have indexed it too."""
         r = self.files.get(rel)
         if not self.readable(rel):
-            return False, "not an indexed text file, and not one the holder may read"
+            return False, self.refusal(rel)
         try:
             st = (self.root / rel).stat()
         except OSError:
@@ -314,16 +349,18 @@ class Held:
         if r and (r["s"], r["m"]) == (st.st_size, st.st_mtime_ns):
             return True, "unchanged since it was indexed"
         self._reindex([rel])
+        if r and self.files.get(rel) is r:
+            return False, "the file changed but could not be read"
         return True, "the file had changed; it was re-read just now"
 
     # ---- answers ----------------------------------------------------------------------------------------------
 
     def lines(self, rel, first, last):
-        rel = rel.replace("\\", "/")
+        rel = self.spelled(rel)
         ok, note = self.current(rel)
         r = self.files.get(rel)
         if not ok or not r:
-            return {"found": False, "note": note if not ok else "not an indexed text file"}
+            return {"found": False, "note": note if not ok else "the file could not be read"}
         got = {}
         for a, b, h in r["c"]:
             if b < first or a > last:
@@ -336,9 +373,9 @@ class Held:
     def fresh_lines(self, rel, first, last):
         """The same answer as lines(), but always from the file on disk: a restored size and time cannot hide an edit.
         Nothing is embedded and the index is left alone."""
-        rel = rel.replace("\\", "/")
+        rel = self.spelled(rel)
         if not self.readable(rel):
-            return {"found": False, "note": "not an indexed text file, and not one the holder may read"}
+            return {"found": False, "note": self.refusal(rel)}
         p = self.root / rel
         try:
             st = p.stat()
@@ -370,23 +407,29 @@ class Held:
         return {"confirmed": mp.code_packet.has_quote(q, window), "on_that_exact_line": exact, **out}
 
     def find(self, needle, limit=20):
+        """Every line on which needle starts, each place counted once."""
         hits, total, seen = [], 0, set()
         for i, x in enumerate(self.texts):
-            body = body_of(x)
-            pos = body.find(needle)
+            start = x.find("\n") + 1             # the body, as body_of gives it, searched without a copy
+            pos = x.find(needle, start)
             if pos < 0:
                 continue
             places = self.where.get(self.hashes[i]) or []
-            if not places:
-                continue
-            rel, a, b = places[0]
-            n = a + body.count("\n", 0, pos)
-            if (rel, n) in seen:                 # the same line, met again in the overlapping next chunk
-                continue
-            seen.add((rel, n))
-            total += len(places)
-            if len(hits) < limit:
-                hits.append({"path": rel, "line": n, "text": body.split("\n")[n - a][:240], "identical_places": len(places)})
+            k = 0                                # lines of the body before pos
+            while places and pos >= 0:
+                k += x.count("\n", start, pos)
+                new = [(rel, a + k) for rel, a, _ in places if (rel, a + k) not in seen]
+                end = x.find("\n", pos)
+                if new:                          # else the same line, met again in the overlapping next chunk
+                    seen.update(new)
+                    total += len(new)
+                    if len(hits) < limit:
+                        line = x[max(start, x.rfind("\n", 0, pos) + 1):end if end >= 0 else None]
+                        hits.append({"path": new[0][0], "line": new[0][1], "text": line[:240], "identical_places": len(new)})
+                if end < 0:
+                    break
+                start, k = end + 1, k + 1
+                pos = x.find(needle, start)
         return {"places_in_all": total, "shown": hits}
 
     def ask(self, report, limit):
@@ -438,7 +481,7 @@ class Held:
         Only chunks still in a file are ranked and, with code_first, only those in implementation files.
         When every permitted chunk is a candidate, the chunks and their keyword index are kept until a file changes.
         When there are more, up to the TABLE limits, the word counts of each chunk that was a candidate are.
-        Otherwise only the word counts of recent candidates are kept, up to TERM_CHARS."""
+        Otherwise the list of permitted chunks is. The word counts of recent candidates outlive a change, up to TERM_CHARS."""
         q = self.embed([report])[0].astype(np.float32)
         code_first = bool(code_first)
         with self.lock:
@@ -449,19 +492,19 @@ class Held:
                 searched = len(rows)
                 scores = (self.vec @ q)[rows].tolist()
             elif not table:
-                allowed = {rel for rel in self.files if not code_first or mp.implementation(rel)}
-                rows, places = [], []
-                for i, h in enumerate(self.hashes):
-                    place = next((p for p in self.where.get(h, ()) if p[0] in allowed), None)
-                    if place:
-                        rows.append(i)
-                        places.append(place)
+                rows, places = cache.get(("rows", code_first)) or ([], [])
                 if not rows:
-                    return {"chunks": [], "searched": 0, "ran_on": self.device}
-                if len(rows) > CANDIDATES:
-                    table = self._table(rows, places, code_first)
-                    if table:
-                        cache[("table", code_first)] = table
+                    allowed = {rel for rel in self.files if not code_first or mp.implementation(rel)}
+                    for i, h in enumerate(self.hashes):
+                        place = next((p for p in self.where.get(h, ()) if p[0] in allowed), None)
+                        if place:
+                            rows.append(i)
+                            places.append(place)
+                    if not rows:
+                        return {"chunks": [], "searched": 0, "ran_on": self.device}
+                    if len(rows) > CANDIDATES:
+                        table = self._table(rows, places, code_first)
+                        cache[("table", code_first) if table else ("rows", code_first)] = table or (rows, places)
             if table:
                 rows, file_number, row_number, make, kw = table
                 searched = len(rows)
@@ -479,7 +522,7 @@ class Held:
             # Two rows at one place would be ordered by score, which differs per report, so those are not kept.
             keep = len({c[:3] for c in found}) == searched and sum(len(c[3]) for c in found) <= CACHE_CHARS
             kw = mp.Keywords([mp.as_doc(c) for c in found], tokens=mp.code_words if code_first else mp.words,
-                             term_counts=None if keep else self.terms)
+                             term_counts=self.terms)
             if keep:
                 cache[code_first] = (rows, found, kw)
         meaning = sorted(range(len(scores)), key=lambda i: (-scores[i], i))
@@ -514,7 +557,7 @@ class Held:
             except Exception:
                 break
             answers.append(out)
-            size += sum(len(c[3]) for c in out["chunks"])
+            size += sum(len(c[3].encode("utf-8")) for c in out["chunks"])
             if size >= mp.BATCH_BYTES or time.perf_counter() - t >= BATCH_SECONDS:
                 break
         return {"answers": answers}
@@ -529,9 +572,13 @@ class Held:
             except OSError:
                 return False
             return self.copy_stamps[path] == (st.st_size, st.st_mtime_ns)
-        same = [p for p in self.copies.get(rel, []) if p != rel and current_stamp(p)] if current_stamp(rel) else []
-        return {"path": rel, "identical_files": len(same), "shown": same[:30],
-                "note": "from the tokenless count index; it is as fresh as that index" if self.copies else "no count index was loaded"}
+        known = current_stamp(rel)
+        same = [p for p in self.copies.get(rel, []) if p != rel and current_stamp(p)] if known else []
+        note = "from the tokenless count index; it is as fresh as that index" if self.copies else "no count index was loaded"
+        if self.copies and not known:
+            note = ("the count index has no current hash of this file, so copies cannot be told: it changed since the count, "
+                    "is not in it under this path, or had no other file of its size")
+        return {"path": rel, "identical_files": len(same), "shown": same[:30], "note": note}
 
     def status(self):
         return {"live": True, "refreshing": self.refreshing, "files": len(self.files), "chunks": len(self.hashes), "ram_mb": round(self.ram_mb()),
@@ -545,10 +592,29 @@ class Held:
 CANNOT_START = 2                          # exit code for an error that every start would repeat; argparse uses it too
 
 
+def listen(port):
+    """The server, without its handler. A port in use is an OSError. Windows would let two programs listen on one port,
+    so a fixed port is tried first; a strict bind would also refuse it for minutes after a holder there has ended."""
+    if port:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+        except OSError:
+            pass                              # nobody answers there
+        else:
+            raise OSError("another program listens on it")
+    return ThreadingHTTPServer(("127.0.0.1", port), None)
+
+
 def start(a):
+    try:                                      # before the index is loaded: a port in use stays in use at every start
+        server = listen(a.port)               # its handler is set below
+    except (OSError, OverflowError) as exc:
+        print(f"start: the holder cannot start: port {a.port}: {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(CANNOT_START) from exc
     try:
         held = Held(a.root, a.index, a.model, a.count)
     except (SystemExit, FileNotFoundError, NotADirectoryError, ModuleNotFoundError, ValueError, KeyError, TypeError, EOFError) as exc:
+        server.server_close()
         print(f"start: the holder cannot start: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         raise SystemExit(CANNOT_START) from exc
     res = reservation.Reservation(a.index)
@@ -572,8 +638,19 @@ def start(a):
         n = {"pid": os.getpid(), "port": server.server_address[1], "token": ticket, "root": str(Path(a.root).resolve()),
              "reserved": res.notes, "loaded_in_seconds": round(held.load_seconds, 1), "since": since, **held.status()}
         tmp = d / "LIVE.json.tmp"
-        tmp.write_text(json.dumps(n, indent=1), encoding="utf-8")
+        tmp.unlink(missing_ok=True)                         # one left by a killed holder would keep its own mode
+        with open(tmp, "w", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as fh:    # it holds the token
+            fh.write(json.dumps(n, indent=1))
         replace_file(tmp, d / "LIVE.json")
+
+    def drop_note():
+        """Remove LIVE.json, unless another holder on this index has written its own since."""
+        try:
+            if json.loads((d / "LIVE.json").read_text(encoding="utf-8"))["token"] != ticket:
+                return
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        (d / "LIVE.json").unlink(missing_ok=True)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -585,7 +662,9 @@ def start(a):
             held.asked += 1
             try:
                 length = int(self.headers.get("Content-Length") or 0)
-                if self.path == "/chunks-many" and not 0 <= length <= 2 * mp.BATCH_BYTES:
+                if length < 0:                              # read(-1) would wait until the client hangs up
+                    raise ValueError("Content-Length is negative")
+                if self.path == "/chunks-many" and length > 2 * mp.BATCH_BYTES:
                     raise ValueError("the batch is too large")
                 b = json.loads(self.rfile.read(length) or b"{}")
                 if self.path == "/stop":
@@ -601,8 +680,10 @@ def start(a):
                        "/copies": lambda: held.copies_of(b["path"]),
                        "/refresh": lambda: {**held.refresh(), "batch_reports": mp.BATCH_REPORTS},   # says /chunks-many is here
                        "/status": held.status}[self.path]()
-            except (KeyError, ValueError, TypeError, AttributeError) as exc:
+            except (KeyError, ValueError, TypeError, AttributeError, OverflowError) as exc:
                 return self._send({"error": f"missing, unknown or malformed: {exc}"}, 400)
+            except Exception as exc:                        # the card or the disk failed: say so instead of hanging up
+                return self._send({"error": f"{type(exc).__name__}: {exc}"}, 500)
             self._send(out)
             if self.path == "/refresh":
                 note()
@@ -615,7 +696,7 @@ def start(a):
             self.end_headers()
             self.wfile.write(data)
 
-    server = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    server.RequestHandlerClass = Handler
     since = time.strftime("%Y-%m-%d %H:%M:%S")
     note()
     ram = held.ram_mb()
@@ -648,8 +729,11 @@ def start(a):
             over, n = held.stalled(a.card_timeout, 0.05)       # checked first: a stall matters more than idleness
             if over:
                 print(f"card stalled: an embedding of {n} texts ran {over:.0f}s past its allowance; force-shut (exit 3)", flush=True)
+                done.set()                                 # no notice is started from here on; one being written ends first
+                if note_lock.acquire(timeout=2):
+                    note_lock.release()
                 try:
-                    (d / "LIVE.json").unlink(missing_ok=True)
+                    drop_note()
                 except OSError:
                     pass                                   # the exit matters more than the notice
                 os._exit(3)
@@ -665,9 +749,15 @@ def start(a):
     finally:
         with note_lock:
             done.set()
-        held.saver.close()
+        server.server_close()
+        # A re-index may be writing to the SSD copy. The lock is kept to the end, or the exit would cut a later write.
+        held.lock.acquire(timeout=30)
+        try:
+            held.saver.close()
+        except Exception as exc:                            # still a stop: keep must not start the holder again
+            print(f"stop: the last write failed: {type(exc).__name__}: {exc}; the next refresh does that part again", flush=True)
         res.release()
-        (d / "LIVE.json").unlink(missing_ok=True)
+        drop_note()
         print("stopped: LIVE.json removed", flush=True)
 
 

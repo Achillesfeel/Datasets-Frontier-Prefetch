@@ -71,7 +71,7 @@ See [live directory](live-directory.md) for the lower-level `count.py`, `index.p
 
 Check the source root, reports, briefs and file lists before use. Keep outputs and indexes in a separate private directory.
 
-The [exclusions](packets.md#secrets) cover names such as `.env`, `*.pem`, `*.key`, `credentials*` and `token.json`, plus folders such as `credentials`, `.ssh`, `.aws` and `.gnupg` below the root. They do not redact the contents of reports, explicit inputs or ordinary source files. Inspect each packet before sharing it.
+The [exclusions](packets.md#secrets) cover names such as `.env`, `*.pem`, `*.key`, `credentials*` and `token.json`, plus folders such as `credentials`, `.ssh`, `.aws`, `.gnupg` and `.kube` below the root. They do not redact the contents of reports, explicit inputs or ordinary source files. Inspect each packet before sharing it.
 
 ## GitHub reads
 

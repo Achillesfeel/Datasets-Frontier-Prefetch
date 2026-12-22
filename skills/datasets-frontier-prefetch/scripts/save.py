@@ -51,23 +51,24 @@ class Saver:
         self.done = {}                           # relative path -> (size, modified time) of finished files
         f = self.dir / "files.jsonl"
         if f.is_file():
-            text, lost = f.read_text(encoding="utf-8"), set()
-            for line in text.splitlines():
-                try:
-                    r = json.loads(line)
-                    lost.discard(r["p"])
-                    if r.get("deleted"):
-                        self.done.pop(r["p"], None)
-                    else:
-                        self.done[r["p"]] = (r["s"], r["m"])
-                        if any(c[2] not in self.known for c in r["c"]):
-                            lost.add(r["p"])
-                except ValueError:
-                    pass                         # a line cut off by a crash: that file is simply done again
+            line, lost = "\n", set()             # an empty journal has no cut-off line to end
+            with open(f, encoding="utf-8") as fh:    # line by line: the journal grows with every edit
+                for line in fh:
+                    try:
+                        r = json.loads(line)
+                        lost.discard(r["p"])
+                        if r.get("deleted"):
+                            self.done.pop(r["p"], None)
+                        else:
+                            self.done[r["p"]] = (r["s"], r["m"])
+                            if any(c[2] not in self.known for c in r["c"]):
+                                lost.add(r["p"])
+                    except ValueError:
+                        pass                     # a line cut off by a crash: that file is simply done again
+            if not line.endswith("\n"):          # the last line read
+                with open(f, "a", encoding="utf-8") as fh:
+                    fh.write("\n")               # end a cut-off line, or it would swallow the next record
             if lost:                             # chunks in no listed shard: removed in the journal too, which holder.py reads
-                if not text.endswith("\n"):
-                    with open(f, "a", encoding="utf-8") as fh:
-                        fh.write("\n")           # end a cut-off line, or it would swallow the first removal
                 self._records([{"p": path, "deleted": True} for path in sorted(lost)])
             self.manifest["files"] = len(self.done)
         self.rows, self.hashes, self.texts, self.pending, self.waiting, self.ready = [], [], [], set(), [], []
@@ -124,7 +125,7 @@ class Saver:
             n += 1                               # a killed write left this number and the holder reserved it: it cannot be replaced
         return n
 
-    def _shard(self, n, vec, names, bodies, flush=False):
+    def _shard(self, n, vec, names, bodies, flush=True):
         """Write one shard's three files. The manifest is not touched."""
         for name in shard_files(n):
             tmp = self.dir / (name + ".tmp")
@@ -132,7 +133,8 @@ class Saver:
                 if name.endswith(".npy"):
                     np.save(fh, vec)
                 elif name.startswith("texts"):
-                    fh.write(json.dumps(bodies, ensure_ascii=False).encode("utf-8"))
+                    # a lone surrogate has no UTF-8 form: it becomes \udXXX, which JSON reads back as the same character
+                    fh.write(json.dumps(bodies, ensure_ascii=False).encode("utf-8", "backslashreplace"))
                 else:
                     fh.write(("\n".join(names) + "\n").encode("ascii"))
                 if flush:
@@ -210,9 +212,8 @@ class Saver:
         tmp = self.dir / "manifest.json.tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(self.manifest))
-            if self.stale:                       # merged shards are removed next: a power cut must not bring back a list that names them
-                fh.flush()
-                os.fsync(fh.fileno())
+            fh.flush()                           # before the rename: a power cut must not leave an empty list, or one naming removed shards
+            os.fsync(fh.fileno())
         os.replace(tmp, self.dir / "manifest.json")
         self.unlisted = False
 
@@ -221,8 +222,8 @@ class Saver:
         (The first version ran this for every file, which re-read the whole waiting list each time and slowed
         a 160,000-file build to about 85 files a second.)"""
         ready = self.ready + [r for r in self.waiting if not any(c[2] in self.pending for c in r["c"])]
-        self.ready = []
         self._records(ready)
+        self.ready = []                          # only once written: a failed append keeps them for the next try
         self.waiting = [r for r in self.waiting if any(c[2] in self.pending for c in r["c"])]
 
     def remove_files(self, paths):

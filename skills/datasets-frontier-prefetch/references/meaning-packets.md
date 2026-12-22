@@ -5,7 +5,7 @@ Use meaning packets when a plain-language report names no file. The script ranks
 - Run every command from the skill folder. In a clone it is `skills/datasets-frontier-prefetch`.
 - Use `python3` instead of `python` on Linux.
 - Replace uppercase names with your own paths, and quote paths that contain spaces.
-- Keep reports, packets and jobs outside the project.
+- Keep reports, packets and jobs outside the project. A one-off run leaves this run's reports and earlier packets out of its search, but a live holder does not.
 
 ## Know what needs authority
 
@@ -34,7 +34,7 @@ python -I -B scripts/meaning_packet.py --keywords-only --code-first --root PROJE
 - Use `--code-first` for implementation questions only. It skips common tests, prose and configuration files.
 - Leave it off when you want docs, settings or tests.
 - A packet shows each source line once, with or without `--code-first`.
-- Use a new output folder each time. A failed row can leave an older packet in place.
+- Use a new output folder each time. A failed row can leave an older packet in place, but never a new main packet.
 
 ## Handle a failed row
 
@@ -89,11 +89,11 @@ python -I -B scripts/meaning_packet.py --root PROJECT --report REPORTS/one.md --
 ~~~
 
 - Expect `"method": "keywords+meaning"`. Check `ran_on` for the device and `note` for any fallback.
-- Choose `--device auto`, `cpu`, `cuda` or `dml:N`. DirectML devices work only on Windows.
+- Choose `--device auto`, `cpu`, `cuda` or `dml:N`. Any other name exits 2. DirectML devices work only on Windows.
 - Let `--device auto` choose by timing. A laptop often lists its built-in graphics chip (`dml:0`) before its real card (`dml:1`).
 - On a graphics card, start at `--batch low`. The largest batch was the slowest at every length, and filling the card's memory stalled it. Keep the card's memory under about three quarters full.
 - Repeat `--model-dir` to merge several models. Add `@mean` to a folder whose model needs mean pooling.
-- Missing parts cause a keyword fallback with a `note`, not a failed row.
+- Missing parts cause a keyword fallback with a `note`, not a failed row. So does a model that fails while it runs, for example when the card runs out of memory.
 
 ### Finding local models
 

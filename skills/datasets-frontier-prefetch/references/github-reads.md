@@ -22,7 +22,7 @@ python -I -B scripts/prefetch.py --jq .name --first-line licenses/mit licenses/a
 ```
 
 - Write repository paths in full, such as `repos/OWNER/REPO/commits/REF`.
-- Never use `{owner}` or `{repo}`. `gh` may fill them from the wrong local repository, so the helper refuses braces.
+- Never use `{owner}`, `{repo}`, `:owner`, `:repo` or `:branch`. `gh` may fill them from the wrong local repository, so the helper refuses them, and any braces. Write a literal colon there as `%3A`, as in `q=user%3Aowner`.
 - Omit the leading slash. The helper refuses full URLs, `..` paths and GraphQL.
 - `--first-line` needs a filter for every endpoint.
 - `--jobs` accepts 1 to 16 and defaults to 8.
@@ -63,8 +63,8 @@ python -I -B scripts/prefetch.py --jq '.[] | select(.key == \"mit\") | .name' li
 - When a rate limit is spent, the helper reads the free `rate_limit` endpoint and shares the answer across the batch. It waits for the reset only if that fits inside `--deadline`. Otherwise it stops at once, and each `error` names the reset time in UTC.
 - `Not requested.` in an `error` means the helper made no call for that row, because the limit was already known to be spent or paused.
 - A secondary rate limit has no reset time that `gh` can show. The helper waits 60 seconds once if that fits, or stops at once.
-- When a rate-limited reply states a Retry-After, the helper follows it, up to 60 seconds of waiting per endpoint.
-- If the reset time cannot be found, the helper retries up to three times, after 2, 4 and 8 seconds. It does not retry other errors, such as HTTP 502.
+- When a rate-limited reply states a Retry-After, the helper follows it, up to 60 seconds of waiting per endpoint. If that wait would reach `--deadline`, the row fails at once with `gh`'s own error.
+- If the reset time cannot be found, the helper retries up to three times, after 2, 4 and 8 seconds, while the wait fits inside `--deadline`. It does not retry other errors, such as HTTP 502.
 - `--max-bytes` defaults to 1,000,000 per endpoint, and 0 removes the cap. It checks output after filtering and joins all pages, so it does not limit download traffic.
 - Each `gh` call stops after 90 seconds, except a `--paginate` call, which only `--deadline` stops.
 - `--deadline` stops the batch after 110 seconds by default. Keep it below your shell tool's timeout.
@@ -82,7 +82,7 @@ Check `$LASTEXITCODE` in PowerShell or `$?` in bash straight after the command.
 - If the error names a reset time, run the failed rows again after it. Do not retry sooner.
 - HTTP 404 can mean a missing item or no access.
 - An oversized response fails with its size in `bytes`. Narrow the filter or page size first.
-- HTML or invalid JSON fails the row. Check for a proxy or a non-JSON endpoint.
+- HTML or invalid JSON fails the row. Check for a proxy or a non-JSON endpoint. Text from a `--jq` filter may start like HTML and is kept.
 - A `note` marks empty output, and a `warning` marks replaced bytes. Check both, even when `ok` is true.
 - Match returned IDs to your request before relying on them.
 - If a read still fails, report the endpoint and error. Do not substitute local data.

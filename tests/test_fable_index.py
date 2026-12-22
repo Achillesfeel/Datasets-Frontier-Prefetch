@@ -1,0 +1,148 @@
+"""Offline tests for index.py's build. The embedder is not needed for these, so a stand-in module takes its place."""
+import importlib.util
+from pathlib import Path
+import sys
+import threading
+import types
+import unittest
+import unittest.mock
+
+import direct_run
+
+scripts = Path(__file__).resolve().parents[1] / "skills" / "datasets-frontier-prefetch" / "scripts"
+sys.path.insert(0, str(scripts))
+stubs = {"embed": types.ModuleType("embed")}
+if importlib.util.find_spec("numpy") is None:
+    stubs["numpy"] = types.ModuleType("numpy")
+else:
+    import numpy  # noqa: F401  (loaded before the patch: undoing the patch would drop it, and numpy cannot load twice)
+with unittest.mock.patch.dict(sys.modules, stubs):
+    spec = importlib.util.spec_from_file_location("index", scripts / "index.py")
+    index = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(index)
+
+
+def test_f152_model_is_built_only_when_files_need_work(tmp_path, monkeypatch):
+    root, out = tmp_path / "root", tmp_path / "index"
+    root.mkdir()
+    out.mkdir()
+    (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+    st = (root / "a.py").stat()
+    loads, closed, removed = [], [], []
+    done = {"a.py": (st.st_size, st.st_mtime_ns), "gone.py": (1, 1)}
+
+    class FakeGpu:
+        def __init__(self, model, **kw):
+            loads.append(model)
+            self.device, self.chunks = "fake", 0
+            self.seconds = {"tokenise": 0.0, "card": 0.0}
+
+        def embed(self, texts):
+            return [[0.0] for _ in texts]
+
+    def fake_saver(*args):
+        return types.SimpleNamespace(
+            done=dict(done), known=set(), pending=set(), seconds=0.0,
+            manifest={"files": 1, "vectors": 1, "shards": []},
+            remove_files=lambda names: removed.append(set(names)),
+            add=lambda *x: None, add_file=lambda x: None, close=lambda: closed.append(True))
+
+    monkeypatch.setattr(index.gpu, "Gpu", FakeGpu, raising=False)
+    monkeypatch.setattr(index.save, "Saver", fake_saver)
+    monkeypatch.setattr(index.count, "bind_root", lambda *args: root)
+    monkeypatch.setattr(index.mp.folder_packet, "scan", lambda r: ([("a.py", st.st_size)], []))
+    monkeypatch.setattr(index.mp, "CODE", {".py"})
+    a = types.SimpleNamespace(root=str(root), index=str(out), model="model", max_tokens=256,
+                              token_budget=4096, readers=1, meter=60, seconds=0)
+    index.build(a)
+    assert loads == []
+    assert removed == [{"gone.py"}] and closed == [True]
+    done.clear()
+    index.build(a)
+    assert loads == ["model"]
+
+
+def test_f154_stop_skips_queued_files(tmp_path, monkeypatch):
+    """A stopped build does not read the rest of the submitted batch."""
+    root, out = tmp_path / "src", tmp_path / "out"
+    root.mkdir()
+    out.mkdir()
+    names = [f"f{i}.py" for i in range(40)]
+    for name in names:
+        (root / name).write_text("x = 1\n", encoding="utf-8")
+    release, calls = threading.Event(), []
+
+    def chunks(text):
+        calls.append(text)
+        if len(calls) > 1:
+            release.wait(10)      # hold the second file until the build has stopped
+        return []
+
+    saver = types.SimpleNamespace(
+        done={}, known=set(), pending=set(), seconds=0.0, manifest={"files": 1, "vectors": 0, "shards": []},
+        remove_files=lambda gone: None,
+        add_file=lambda row: (out / "STOP").write_text("", encoding="utf-8"),
+        close=release.set)        # build calls close after it sets the stop event
+    card = types.SimpleNamespace(device="none", chunks=0, seconds={"tokenise": 0.0, "card": 0.0})
+    monkeypatch.setattr(index.gpu, "Gpu", lambda *a, **k: card, raising=False)
+    monkeypatch.setattr(index.save, "Saver", lambda *a, **k: saver)
+    monkeypatch.setattr(index.count, "bind_root", lambda *a, **k: root)
+    monkeypatch.setattr(index.mp.folder_packet, "scan", lambda r: ([(n, (root / n).stat().st_size) for n in names],))
+    monkeypatch.setattr(index.mp, "CODE", {".py"})
+    monkeypatch.setattr(index, "file_chunks", chunks)
+    before = set(threading.enumerate())
+    index.build(types.SimpleNamespace(root=str(root), index=str(out), model="m", max_tokens=256,
+                                      token_budget=4096, seconds=0, readers=1, meter=60))
+    for thread in set(threading.enumerate()) - before:
+        thread.join(20)
+        assert not thread.is_alive()
+    assert len(calls) <= 2        # the finished file and at most the one in flight
+
+
+def test_f155_reader_failure_ends_build(tmp_path, monkeypatch):
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    out = tmp_path / "index"
+    out.mkdir()
+    card = types.SimpleNamespace(device="none", chunks=0, seconds={"tokenise": 0.0, "card": 0.0})
+    monkeypatch.setattr(index.gpu, "Gpu", lambda *a, **k: card, raising=False)
+    monkeypatch.setattr(index.count, "bind_root", lambda root, *a: root)
+    monkeypatch.setattr(index.mp.folder_packet, "scan", lambda root: ([("a.py", 6)],))
+    lines = []
+    monkeypatch.setattr(index.Meter, "line", lambda *a: lines.append(1) or "meter")
+
+    def run(readers, meter, chunker):
+        saver = unittest.mock.Mock(done={}, known=set(), pending=set(), seconds=0.0,
+                                   manifest={"files": 0, "vectors": 0, "shards": []})
+        monkeypatch.setattr(index.save, "Saver", lambda *a: saver)
+        monkeypatch.setattr(index, "file_chunks", chunker)
+        args = types.SimpleNamespace(root=str(tmp_path), index=str(out), model="m", seconds=0, max_tokens=256,
+                                     token_budget=4096, readers=readers, meter=meter)
+        errors = []
+
+        def target():
+            try:
+                index.build(args)
+            except Exception as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=target, daemon=True)
+        t.start()
+        t.join(10)
+        assert not t.is_alive(), "build hung after the reader thread failed"
+        saver.close.assert_called_once_with()
+        return errors, saver
+
+    boom = RuntimeError("bad chunk")
+    assert run(2, 60, unittest.mock.Mock(side_effect=boom))[0] == [boom]
+    errors, _ = run(0, 60, lambda text: [])
+    assert [type(e) for e in errors] == [ValueError]
+    lines.clear()
+    errors, saver = run(2, 0, lambda text: [])
+    assert errors == [] and saver.add_file.call_count == 1
+    assert len(lines) == 1  # only the closing line, none from the ticker
+
+
+load_tests = direct_run.loader(globals())
+
+if __name__ == "__main__":
+    unittest.main()

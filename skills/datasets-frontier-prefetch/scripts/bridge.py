@@ -12,14 +12,42 @@ the project. The holder searches its index but reads the current file from disk 
   bridge.py INDEX refresh                             fold in what changed on disk, now
 
 INDEX can be left out when the PREFETCH_LIVE variable names it. Paths are relative to the live directory, with
-forward slashes. Exit 0 with an answer, 3 when the directory is not live, 4 when the holder refused.
+forward slashes. Exit 0 with an answer, 2 for bad usage (too many arguments too: a quote the shell split up is never
+checked in part), 3 when the directory is not live, 4 when the holder refused.
 """
 import json
 import os
+import socket
 import sys
-import urllib.error
-import urllib.request
 from pathlib import Path
+
+
+TAKES = {"status": 0, "confirm": 3, "lines": 3, "find": 1, "ask": 1, "copies": 1, "refresh": 0, "stop": 0}   # texts after the verb
+FLAGS = {"find": ("--limit",), "ask": ("--max-bytes", "--out")}
+
+
+def post(port, token, path, payload):
+    """(status, body) from the holder on this computer. A plain socket: it starts far quicker than urllib.request, which
+    is most of a call's time, and it never goes through a proxy, so the token stays on the machine."""
+    data = json.dumps(payload).encode("utf-8")
+    head = (f"POST {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nX-Token: {token}\r\n"
+            f"Content-Length: {len(data)}\r\n\r\n")
+    with socket.create_connection(("127.0.0.1", port), timeout=600) as s:
+        s.sendall(head.encode("latin-1") + data)
+        with s.makefile("rb") as r:
+            first, size = r.readline().split(None, 2), None
+            if len(first) < 2 or not first[0].startswith(b"HTTP/"):
+                raise ValueError("the answer is not HTTP")
+            for line in iter(r.readline, b""):
+                name, _, value = line.partition(b":")
+                if name.lower() == b"content-length":
+                    size = int(value)
+                if not line.strip():
+                    break
+            body = r.read() if size is None else r.read(size)
+    if size is not None and len(body) < size:
+        raise ValueError("the answer was cut short")
+    return int(first[1]), body
 
 
 def call(index, path, payload):
@@ -27,18 +55,21 @@ def call(index, path, payload):
     if not note.is_file():
         print(json.dumps({"live": False, "note": f"no LIVE.json in {index}: the holder is not running"}))
         sys.exit(3)
-    n = json.loads(note.read_text(encoding="utf-8"))
-    req = urllib.request.Request(f"http://127.0.0.1:{n['port']}{path}", data=json.dumps(payload).encode("utf-8"),
-                                 headers={"Content-Type": "application/json", "X-Token": n["token"]})
     try:
-        with urllib.request.urlopen(req, timeout=600) as r:
-            return json.loads(r.read())
-    except urllib.error.HTTPError as exc:
-        print(exc.read().decode("utf-8", "replace"))
-        sys.exit(4)
-    except (urllib.error.URLError, OSError) as exc:
+        n = json.loads(note.read_text(encoding="utf-8"))
+        port, token = int(n["port"]), n["token"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(json.dumps({"live": False, "note": f"LIVE.json is there but not usable: {type(exc).__name__}: {exc}"}))
+        sys.exit(3)
+    try:
+        status, body = post(port, token, path, payload)
+        if 200 <= status < 300:
+            return json.loads(body)
+    except (OSError, ValueError, OverflowError) as exc:
         print(json.dumps({"live": False, "note": f"LIVE.json is there but the holder does not answer: {exc}"}))
         sys.exit(3)
+    print(body.decode("utf-8", "replace"))
+    sys.exit(4)
 
 
 def utf8_out():
@@ -52,15 +83,16 @@ def utf8_out():
 def main(argv):
     utf8_out()
     args = list(argv)
-    verbs = ("status", "confirm", "lines", "find", "ask", "copies", "refresh", "stop")
-    index = os.environ.get("PREFETCH_LIVE") if args and args[0] in verbs else (args.pop(0) if args else None)
-    if not index or not args or args[0] not in verbs:
+    index = os.environ.get("PREFETCH_LIVE") if args and args[0] in TAKES else (args.pop(0) if args else None)
+    if not index or not args or args[0] not in TAKES:
         print(__doc__)
         return 2
     verb, rest = args[0], args[1:]
-    opt = {}
-    while "--limit" in rest or "--max-bytes" in rest or "--out" in rest:
-        for flag in ("--limit", "--max-bytes", "--out"):
+    opt, flags = {}, FLAGS.get(verb, ())
+    if flags and len(rest) % 2 and all(x in flags for x in rest[1::2]):     # TEXT, then flag and value pairs: TEXT is never a
+        opt, rest = dict(zip(rest[1::2], rest[2::2])), rest[:1]             # flag here, even when it reads like one
+    while len(rest) > 1 and any(flag in rest for flag in flags):
+        for flag in flags:
             if flag in rest:
                 i = rest.index(flag)
                 if i + 1 >= len(rest):
@@ -68,6 +100,9 @@ def main(argv):
                     return 2
                 opt[flag] = rest[i + 1]
                 del rest[i:i + 2]
+    if len(rest) != TAKES[verb]:
+        print(f"{verb} takes {TAKES[verb]} argument(s) and got {len(rest)}; put quotes around a text with spaces\n\n{__doc__}")
+        return 2
     try:
         if verb == "confirm":
             out = call(index, "/confirm", {"path": rest[0], "line": int(rest[1]), "quote": rest[2]})
@@ -101,7 +136,7 @@ def main(argv):
             return 0
         print(json.dumps(call(index, "/" + verb, {}), indent=1))
         return 0
-    except (IndexError, ValueError):
+    except ValueError:
         print(__doc__)
         return 2
 

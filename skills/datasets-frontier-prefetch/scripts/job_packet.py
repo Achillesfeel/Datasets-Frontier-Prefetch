@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import ntpath
+import os
 from pathlib import Path, PureWindowsPath
 import re
 import stat
@@ -15,10 +16,18 @@ import packet
 EXCLUDED = packet.SECRET_FOLDERS | packet.SKIP_FOLDERS | {".cache"}
 
 
-def checked_path(path):
-    """Check each component before resolving it. Windows junctions are reparse points."""
-    path = path.absolute()
-    for part in (*reversed(path.parents), path):
+def checked_path(path, base=None):
+    """Check each component below base, a folder already checked, before resolving it. Without base only the last one is
+    checked: where the user keeps the project or the job does not matter, unless it is in a folder for secrets.
+    Windows junctions are reparse points."""
+    if base is None:
+        path = path.absolute()
+        base = path.parent.resolve()
+        if any(p.lower() in packet.SECRET_FOLDERS for p in base.parts):
+            raise ValueError("excluded path: in a folder for secrets")
+        path = base / path.name
+    below = path.relative_to(base).parts
+    for part in (*reversed(list(path.parents)[:len(below) - 1]), path):
         if part.name.lower() in EXCLUDED or packet.looks_secret(part.name):
             raise ValueError(f"excluded path: {part.name}")
         try:
@@ -28,7 +37,7 @@ def checked_path(path):
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise ValueError(f"link or junction: {part.name}")
     resolved = path.resolve()
-    if any(p.lower() in EXCLUDED or packet.looks_secret(p) for p in resolved.parts):
+    if any(p.lower() in EXCLUDED or packet.looks_secret(p) for p in resolved.parts[-len(below):]):
         raise ValueError("excluded path after resolution")
     return resolved
 
@@ -40,6 +49,8 @@ def read_file(path):
     if info.st_size > packet.MAX_FILE_BYTES:
         raise ValueError(f"file exceeds {packet.MAX_FILE_BYTES} bytes: {path.name}")
     with path.open("rb") as f:
+        if path.resolve() != path or not os.path.samestat(os.fstat(f.fileno()), path.lstat()):
+            raise ValueError(f"file changed while reading: {path.name}")    # a link put there after checked_path
         data = f.read(packet.MAX_FILE_BYTES + 1)
     if len(data) != info.st_size:
         raise ValueError(f"file changed while reading: {path.name}")
@@ -74,19 +85,32 @@ def build(root, files, out, max_bytes):
     root, out = checked_path(root), checked_path(out)
     if not root.is_dir():
         raise ValueError("--root must be a directory")
-    if out.exists() or out.is_relative_to(root):
+    if out.exists() or out.is_relative_to(root) or any(p.exists() and p.samefile(root) for p in out.parents):
         raise ValueError("--out must be a new directory outside --root")
     if max_bytes < 1:
         raise ValueError("--max-bytes must be positive")
     names = file_list(files)
+    made = [p for p in out.parents if not p.exists()]
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        return write_job(root, names, out, max_bytes)
+    except BaseException:
+        for folder in made:                                 # a failed run leaves nothing behind
+            try:
+                folder.rmdir()
+            except OSError:                                 # never made, or another run uses it
+                pass
+        raise
+
+
+def write_job(root, names, out, max_bytes):
     body, hashes = bytearray(), {}
-    out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out.parent) as temp:
         stage = Path(temp) / "job"
         for name in names:
-            path = checked_path(root / name)
-            if not path.is_relative_to(root) or path.relative_to(root) != Path(name):
-                raise ValueError(f"unexpected resolved path: {name}")
+            path = checked_path(root / name, root)
+            if not path.is_relative_to(root) or path.relative_to(root).as_posix() != name:      # text: Path ignores case on Windows
+                raise ValueError(f"unexpected resolved path: {name} is {path.name if path.is_relative_to(root) else 'outside --root'}")
             data = read_file(path)
             try:
                 text = data.decode("utf-8-sig")

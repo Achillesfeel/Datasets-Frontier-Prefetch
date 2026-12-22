@@ -20,9 +20,11 @@ REFUSED = "Supply a relative REST endpoint on the current GitHub host."
 RATE_LIMITED = re.compile(r"HTTP 429|rate limit", re.IGNORECASE)
 SECONDARY_LIMIT = re.compile(r"secondary rate limit", re.IGNORECASE)
 RETRY_AFTER = re.compile(r"retry[- ]after\W{0,3}(\d+)", re.IGNORECASE)
+PLACEHOLDER = re.compile(r"[{}]|:(owner|repo|branch)\b", re.ASCII)  # gh fills {owner} and the older :owner
 DEADLINE_ERROR = "not finished before --deadline"
 CALL_TIMEOUT = 90
 DEFAULT_DEADLINE = 110  # ends before a caller's 120-second tool timeout kills the batch with nothing printed
+MAX_DEADLINE = 2000000  # about 23 days, in place of "inf": the longest wait every platform's timers accept
 MAX_RETRY_WAIT = 60
 SECONDARY_WAIT = 60  # GitHub asks for at least a minute after a secondary limit that states no Retry-After
 LOOKUP_TIMEOUT = 10
@@ -47,8 +49,9 @@ def endpoint(value):
     if (parsed.scheme or parsed.netloc or not re.match(r"[a-zA-Z0-9]", path) or "\\" in path
             or ".." in path.split("/") or path.rstrip("/").lower() == "graphql"):
         raise ValueError(REFUSED)
-    if any(c in text for c in "{}" for text in (value, path)):
-        raise ValueError("Write the full OWNER/REPO: gh would fill {owner} or {repo} from the current folder.")
+    if PLACEHOLDER.search(value) or "{" in path or "}" in path:
+        raise ValueError("Write the full OWNER/REPO: gh would fill {owner}, {repo} or :owner, :repo, :branch from the "
+                         "current folder. Write a literal colon there as %3A.")
     return value
 
 
@@ -97,7 +100,9 @@ class Limits:
     """What the batch knows about spent rate limits, shared by its workers so that one lookup serves every row."""
 
     def __init__(self):
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()  # one lookup at a time
+        # Held during a lookup for that limit, so its rows wait for the answer and rows on other limits do not.
+        self.locks = {name: threading.Lock() for name in ("none", "core", "search", "code_search")}
         self.holds = {}  # limit name -> (monotonic time it ends, sentence for the row's error)
         self.looked_at = float("-inf")
         self.failed_lookups = 0
@@ -106,7 +111,7 @@ class Limits:
     def hold(self, name):
         """(seconds left, is it the secondary limit, sentence) for the longest hold on this limit, or None."""
         now = time.monotonic()
-        with self.lock:
+        with self.locks[name]:
             found = [(round(self.holds[key][0] - now, 3), key == "secondary", self.holds[key][1])
                      for key in (name, "secondary") if key in self.holds]
         return max((item for item in found if item[0] > 0), default=None)
@@ -114,7 +119,7 @@ class Limits:
     def learn(self, gh, name, error, deadline_at):
         """Record a hold after a rate-limited reply. No hold is recorded when gh cannot show the limit as spent."""
         failed_at = time.monotonic()
-        with self.lock:
+        with self.locks[name], self.lock:
             if SECONDARY_LIMIT.search(error):  # rate_limit does not report this one, and asking counts against it
                 self.holds["secondary"] = (failed_at + SECONDARY_WAIT, "GitHub gives no reset time for a secondary "
                                            f"rate limit. Wait at least {SECONDARY_WAIT} seconds before you try again.")
@@ -189,7 +194,7 @@ def read_one(gh, path, jq, first_line=False, max_bytes=0, paginate=False, deadli
             row.update(exit=124, error=DEADLINE_ERROR if cap is None or limit < cap
                        else f"GitHub CLI timed out after {CALL_TIMEOUT} seconds.")
             return row
-        except OSError as exc:
+        except (OSError, ValueError) as exc:  # ValueError: a filter with a NUL cannot be an argument
             row["error"] = str(exc)
             return row
         if run.returncode:
@@ -207,9 +212,8 @@ def read_one(gh, path, jq, first_line=False, max_bytes=0, paginate=False, deadli
                     error = f"{error} {hold[2]}"
             if attempt < 3 and limited:
                 delay = min(int(found.group(1)) if found else 2 ** (attempt + 1), MAX_RETRY_WAIT - waited)
-                if deadline_at is not None:
-                    delay = min(delay, deadline_at - time.monotonic())
-                if delay > 0:
+                # A wait that reaches the deadline leaves no time to retry, so gh's own error is returned now.
+                if delay > 0 and (deadline_at is None or delay < deadline_at - time.monotonic()):
                     waited += delay
                     time.sleep(delay)
                     continue
@@ -224,7 +228,8 @@ def read_one(gh, path, jq, first_line=False, max_bytes=0, paginate=False, deadli
         except UnicodeDecodeError:
             raw = run.stdout.decode("utf-8", errors="replace")
             row["warning"] = "GitHub CLI output contained invalid UTF-8; bytes were replaced."
-        if raw.lstrip()[:15].lower().startswith(("<!doctype", "<html")):
+        # gh applies --jq to JSON only, so filtered output is a field's text, whatever it starts with.
+        if not jq and raw.lstrip()[:15].lower().startswith(("<!doctype", "<html")):
             row.update(error="GitHub CLI returned an HTML page instead of an API response.")
             return row
         try:
@@ -317,7 +322,7 @@ def main(argv=None):
     gh = find_gh()
     if not gh:
         parser.error("GitHub CLI (gh) is unavailable in this task.")
-    deadline_at = time.monotonic() + args.deadline
+    deadline_at = time.monotonic() + min(args.deadline, MAX_DEADLINE)
     rows = [None] * len(paths)
     limits = Limits()
 
@@ -331,11 +336,16 @@ def main(argv=None):
         futures = [pool.submit(read_one, gh, path, jq, args.first_line, args.max_bytes,
                                args.paginate, deadline_at, limits) for path, jq in entries]
         index = {future: i for i, future in enumerate(futures)}
-        try:
-            for future in as_completed(futures, timeout=max(0, deadline_at - time.monotonic())):
-                emit(index[future], future.result())
-        except FuturesTimeout:
-            pass
+        pending = set(futures)
+        while pending:
+            left = max(0, deadline_at - time.monotonic())
+            try:  # one second at a time, because Windows holds back Ctrl-C until a wait ends
+                for future in as_completed(pending, timeout=min(left, 1)):
+                    pending.discard(future)
+                    emit(index[future], future.result())
+            except FuturesTimeout:
+                if left <= 1:
+                    break
         for i, row in enumerate(list(rows)):
             if row is None:
                 emit(i, {"path": paths[i], "ok": False, "exit": 124, "data": None, "error": DEADLINE_ERROR})
@@ -347,4 +357,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:  # a normal exit would wait for the workers, which may sleep for a minute and then call gh
+        print("Interrupted.", file=sys.stderr, flush=True)
+        os._exit(130)
