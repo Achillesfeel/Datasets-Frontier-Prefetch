@@ -20,19 +20,22 @@ import queue
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import embed as gpu  # noqa: E402
-import count  # noqa: E402
-import meaning_packet as mp  # noqa: E402  (chunk rules, secret rules)
-import save  # noqa: E402
+# Run as a script, status and help need none of these modules, so they skip the load. Importers always get them all.
+if __name__ != "__main__" or sys.argv[1:2] not in (["status"], ["-h"], ["--help"]):
+    import embed as gpu  # noqa: E402
+    import count  # noqa: E402
+    import meaning_packet as mp  # noqa: E402  (chunk rules, secret rules)
+    import save  # noqa: E402
+    CHUNK, STEP = mp.CHUNK, mp.STEP
+    file_chunks = mp.file_chunks     # the one chunker lives in meaning_packet.py; holder.py reaches it as index.file_chunks
 
 EMBED_AT = 1024           # new chunks gathered before the card is called
 READERS = 16              # files read at once: an SSD answers several requests together
 METER_S = 10              # seconds between meter lines
-CHUNK, STEP = mp.CHUNK, mp.STEP
-file_chunks = mp.file_chunks     # the one chunker lives in meaning_packet.py; holder.py reaches it as index.file_chunks
 
 
 class Meter:
@@ -76,22 +79,31 @@ def build(a):
     if (out / "LIVE.json").exists():
         raise SystemExit("index already held; refresh through the bridge instead")
     root = count.bind_root(root, out, ("manifest.json", "files.jsonl", "vectors-*.npy"))
-    g = gpu.Gpu(a.model, max_tokens=a.max_tokens, token_budget=a.token_budget)
     saver = save.Saver(out, Path(a.model).name, a.max_tokens)
+    (out / "STOP").unlink(missing_ok=True)      # left from an earlier stop; one that appears from here on is honoured
     meter = Meter()
     t = time.perf_counter()
     texts = [(rel, size) for rel, size in mp.folder_packet.scan(root)[0]
              if Path(rel).suffix.lower() in mp.CODE and size <= mp.MAX_FILE_BYTES]
     scan_s = time.perf_counter() - t
-    saver.remove_files(set(saver.done).difference(rel for rel, _ in texts))
     todo = to_do(root, texts, saver.done)
+    if todo:
+        t = time.perf_counter()
+        g = gpu.Gpu(a.model, max_tokens=a.max_tokens, token_budget=a.token_budget)
+        meter.t0 += time.perf_counter() - t      # loading the model stays out of the meter's rates
+    else:                                        # nothing to embed: the meter only needs zero counters
+        g = types.SimpleNamespace(device="not loaded", seconds={"tokenise": 0.0, "card": 0.0}, chunks=0)
+    saver.remove_files(set(saver.done).difference(rel for rel, _ in texts))
     meter.n["todo"] = len(todo)
     print(f"scan: {len(texts):,} text files in {scan_s:.0f}s ({len(texts) / max(scan_s, 1e-6):,.0f} files/s) | already indexed "
           f"{len(texts) - len(todo):,} | to do {len(todo):,} | on disk {len(saver.known):,} chunks | card {g.device}", flush=True)
     stop = threading.Event()
     q = queue.Queue(maxsize=256)
+    failed = []               # errors from the reader or from single files; the first is raised again once the index is saved
 
     def load_one(rel):
+        if stop.is_set():          # the rest of a submitted batch is not wanted after a stop
+            return None
         p = root / rel
         try:
             t1 = time.perf_counter()
@@ -101,6 +113,10 @@ def build(a):
             cs = file_chunks(mp.code_packet.decode(data)[0])
             return rel, st.st_size, st.st_mtime_ns, len(data), cs, t2 - t1, time.perf_counter() - t2
         except OSError:
+            return None
+        except Exception as exc:       # one bad file must not keep the files after it out of the index
+            print(f"could not index {rel}: {exc!r}", file=sys.stderr, flush=True)
+            failed.append(exc)
             return None
 
     def reader():
@@ -117,13 +133,20 @@ def build(a):
                     t4 = time.perf_counter()
                     q.put(item[:5])
                     meter.s["blocked"] += time.perf_counter() - t4
-        q.put(None)
+
+    def run_reader():
+        try:
+            reader()
+        except BaseException as exc:
+            failed.append(exc)
+        finally:
+            q.put(None)            # always sent, or the main loop would wait forever
 
     def ticker():
-        while not stop.wait(a.meter):
+        while a.meter > 0 and not stop.wait(a.meter):
             print(meter.line(g, saver), flush=True)
 
-    threading.Thread(target=reader, daemon=True).start()
+    threading.Thread(target=run_reader, daemon=True).start()
     threading.Thread(target=ticker, daemon=True).start()
     buf_h, buf_t, seen = [], [], set()
     deadline = time.perf_counter() + a.seconds if a.seconds else None
@@ -144,8 +167,12 @@ def build(a):
                 why = "stopped by the STOP file"
                 break
             t1 = time.perf_counter()
-            item = q.get()
-            meter.s["starved"] += time.perf_counter() - t1
+            try:
+                item = q.get(timeout=0.5)      # wake up to look at the deadline, STOP and Ctrl-C again
+            except queue.Empty:
+                continue
+            finally:
+                meter.s["starved"] += time.perf_counter() - t1
             if item is None:
                 break
             rel, size, mtime, nbytes, cs = item
@@ -167,6 +194,8 @@ def build(a):
     stop.set()
     flush()
     saver.close()
+    if failed:
+        raise failed[0]
     print(meter.line(g, saver), flush=True)
     print(f"{why} | index now holds {saver.manifest['files']:,} files and {saver.manifest['vectors']:,} vectors in {len(saver.manifest['shards'])} shards "
           f"| the card waited for files {meter.s['starved']:.0f}s; the reader waited for the card {meter.s['blocked']:.0f}s", flush=True)
@@ -194,6 +223,8 @@ def main():
     s = sub.add_parser("status")
     s.add_argument("index")
     a = ap.parse_args()
+    if a.cmd == "build" and a.readers < 1:
+        ap.error("--readers must be at least 1")
     if a.cmd == "build" and not a.token_budget:
         a.token_budget = default_budget(a.max_tokens)
     try:

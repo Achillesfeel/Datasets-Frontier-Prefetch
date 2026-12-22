@@ -27,7 +27,7 @@ class Reservation:
         self.handles = {}
         self.windows = os.name == "nt"
         self.append_handle = None
-        self.notes = []
+        self.notes = []                         # what took effect and what did not; the holder shows it in LIVE.json
         if self.windows:
             self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
             self.k32.CreateFileW.restype = ctypes.c_void_p
@@ -47,6 +47,8 @@ class Reservation:
         h = self.k32.CreateFileW(str(self.dir / name), GENERIC_READ, SHARE_READ, None, OPEN_EXISTING, 0, None)
         if h and h != INVALID:
             self.handles[name] = h
+        else:
+            self.notes.append(f"{name} is not reserved (Windows error {ctypes.get_last_error()}): other programs can change it")
 
     def hold_all(self):
         for p in sorted(self.dir.iterdir()):
@@ -61,6 +63,8 @@ class Reservation:
         h = self.k32.CreateFileW(str(self.dir / name), FILE_APPEND_DATA, SHARE_READ, None, OPEN_ALWAYS, 0, None)
         if h and h != INVALID:
             self.append_handle = h
+        else:
+            self.notes.append(f"{name} is not reserved (Windows error {ctypes.get_last_error()}): records are added without a lock")
 
     def append(self, text):
         data = text.encode("utf-8")
@@ -93,9 +97,11 @@ class Reservation:
 
 
 def blocked(path):
-    """True when writing to this file is refused: the test that a reservation holds."""
+    """True when writing to this existing file is refused: the test that a reservation holds. It creates nothing."""
+    if not Path(path).is_file():
+        return False
     try:
-        with open(path, "ab"):
+        with open(path, "r+b"):
             return False
     except OSError:
         return True

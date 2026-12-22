@@ -13,10 +13,12 @@ It listens on this computer only, needs the token from LIVE.json, changes nothin
 that looks like a secret. Use bridge.py to talk to it.
 """
 import argparse
+from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import secrets
+import socket
 import sys
 import threading
 import time
@@ -38,6 +40,19 @@ TABLE_CHUNKS = 10_000                     # most chunks one keyword table may co
 TABLE_CHARS = 8_000_000                   # and most text, paths included
 TERM_CHARS = 8_000_000                    # most text the word counts kept for ask and for larger corpora may cover
 BATCH_SECONDS = 2.0                      # a batch starts no further report after this long
+SPARE_ROWS, SPARE_SHARE = 1024, 8        # spare rows in the vector array: this many, or one for every 8 held if that is more
+REFRESH_WAIT = 240.0                     # longest a /refresh waits for a running refresh before it gives up
+
+
+def replace_file(tmp, dest, tries=20, pause=0.05):
+    """os.replace, tried again for about a second: on Windows a reader holding dest open makes it fail for a moment."""
+    for n in range(tries):
+        try:
+            return os.replace(tmp, dest)
+        except PermissionError:
+            if n == tries - 1:
+                raise
+            time.sleep(pause)
 
 
 def body_of(text):
@@ -45,14 +60,21 @@ def body_of(text):
 
 
 class Held:
+    store = None                          # the array self.vec is the filled part of; None until spare rows are needed
+
     def __init__(self, root, index, model, count_index=None):
         t = time.perf_counter()
         self.root, self.dir = count.bind_root(root, index, create=False), Path(index)
         self.lock = threading.RLock()
         self.saver = save.Saver(self.dir, Path(model).name, json.loads((self.dir / "manifest.json").read_text(encoding="utf-8"))["max_tokens"])
         m = self.saver.manifest
-        self.vec = (np.vstack([np.load(self.dir / f"vectors-{n:05d}.npy") for n in m["shards"]]).astype(np.float32)
-                    if m["shards"] else None)
+        self.vec = None
+        if m["shards"]:
+            parts = [np.load(self.dir / f"vectors-{n:05d}.npy") for n in m["shards"]]
+            rows = sum(len(p) for p in parts)
+            self.store = self._array(rows, parts[0].shape[-1])
+            self.vec = np.concatenate(parts, out=self.store[:rows])
+            del parts
         self.hashes = [h for n in m["shards"] for h in (self.dir / f"hashes-{n:05d}.txt").read_text(encoding="ascii").split()]
         self.texts = [x for n in m["shards"] for x in json.loads((self.dir / f"texts-{n:05d}.json").read_text(encoding="utf-8"))]
         self.row = {h: i for i, h in enumerate(self.hashes)}
@@ -82,7 +104,9 @@ class Held:
         if self.vec is None:
             self.vec = np.empty((0, warm.shape[1]), dtype=np.float32)
         self.load_seconds = time.perf_counter() - t
-        self.asked, self.refreshing, self.last_refresh = 0, False, None
+        self.asked, self.refreshing, self.last_refresh, self.refreshed_at = 0, False, None, None
+        self.refresh_lock = threading.Lock()               # one refresh at a time; a caller that meets one waits for it
+        self.keeper_error = self.card_keeper_error = None  # the last error each keeper thread survived, with its time
 
     def _load_files(self):
         with open(self.dir / "files.jsonl", encoding="utf-8") as fh:
@@ -150,11 +174,37 @@ class Held:
     def ram_mb(self):
         return (self.vec.nbytes + sum(len(x) for x in self.texts)) / 1e6
 
+    # ---- the vector array -------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _array(rows, width):
+        """An array for this many rows and some spare. The spare part takes no RAM until it is written."""
+        return np.empty((rows + max(SPARE_ROWS, rows // SPARE_SHARE), width), dtype=np.float32)
+
+    def _fits(self, more):
+        return self.store is not None and self.vec.base is self.store and len(self.vec) + more <= len(self.store)
+
+    def _make_room(self, more):
+        """See that `more` rows fit. The matrix is copied without the lock, so questions go on: filled rows never
+        change, and only rows another re-index added meanwhile are copied under it."""
+        with self.lock:
+            if self._fits(more):
+                return
+            old = self.vec
+        n = len(old)
+        store = self._array(n + more, old.shape[1])
+        store[:n] = old
+        with self.lock:
+            rows = len(self.vec)
+            if not self._fits(more) and rows <= len(store):
+                store[n:rows] = self.vec[n:]
+                self.store, self.vec = store, store[:rows]
+
     # ---- keeping current --------------------------------------------------------------------------------------
 
     def _reindex(self, rels):
         """Re-read these files, embed chunks never seen, update RAM and the SSD copy. Returns how many chunks were new."""
-        new_h, new_t, records = [], [], []
+        new_h, new_t, records, met = [], [], [], set()
         for rel in rels:
             p = self.root / rel
             try:
@@ -163,20 +213,33 @@ class Held:
             except OSError:
                 continue
             for a, b, body, h in cs:
-                if h not in self.row and h not in new_h:
+                if h not in self.row and h not in met:
+                    met.add(h)
                     new_h.append(h)
                     new_t.append(f"{rel}\n{body}")
             records.append({"p": rel, "s": st.st_size, "m": st.st_mtime_ns, "c": [[c[0], c[1], c[3]] for c in cs]})
         if new_h:
             vec = self.embed(new_t)
-            with self.lock:
-                self.small = {}
-                self.saver.add(new_h, vec, new_t)
-                self.vec = np.vstack([self.vec, vec.astype(np.float32)])
-                for h, x in zip(new_h, new_t):
-                    self.row[h] = len(self.hashes)
-                    self.hashes.append(h)
-                    self.texts.append(x)
+            stored = False
+            while not stored:
+                self._make_room(len(new_h))
+                with self.lock:
+                    if not self._fits(len(new_h)):                             # another re-index took the room
+                        continue
+                    stored = True
+                    keep = [j for j, h in enumerate(new_h) if h not in self.row]   # another re-index may have added some
+                    if len(keep) < len(new_h):                                     # while this one was embedding
+                        new_h, new_t, vec = [new_h[j] for j in keep], [new_t[j] for j in keep], vec[keep]
+                    if new_h:
+                        self.small = {}
+                        self.saver.add(new_h, vec, new_t)
+                        rows = len(self.vec)
+                        self.store[rows:rows + len(new_h)] = vec
+                        self.vec = self.store[:rows + len(new_h)]
+                        for h, x in zip(new_h, new_t):
+                            self.row[h] = len(self.hashes)
+                            self.hashes.append(h)
+                            self.texts.append(x)
         with self.lock:                                    # one writer at a time: a refresh and a question cannot race for a shard
             for r in records:
                 self._set_file(r)
@@ -185,15 +248,19 @@ class Held:
                 self.saver._write(len(self.saver.rows))    # changes go to the SSD copy at once, not at the next full shard
         return len(new_h)
 
-    def refresh(self):
-        """Walk the tree (nothing opened), fold in what changed, drop what was deleted."""
-        if self.refreshing:
+    def refresh(self, wait=True):
+        """Walk the tree (nothing opened), fold in what changed, drop what was deleted.
+        A caller that meets a running refresh waits for it (up to REFRESH_WAIT), then runs its own, because edits may
+        postdate the running one: the answer always means 'folded in as of now'. With wait=False it returns at once."""
+        t0 = time.perf_counter()
+        waited = not self.refresh_lock.acquire(blocking=False)
+        if waited and (not wait or not self.refresh_lock.acquire(timeout=REFRESH_WAIT)):
             return {"already_refreshing": True}
         self.refreshing = True
         t = time.perf_counter()
         try:
-            seen, changed = set(), []
-            for rel, size, mtime, secret in count.walk(str(self.root)):
+            seen, changed, skipped = set(), [], Counter()
+            for rel, size, mtime, secret in count.walk(str(self.root), prune=mp.folder_packet.packet.SKIP_FOLDERS, skipped=skipped):
                 if secret or Path(rel).suffix.lower() not in mp.CODE or size > mp.MAX_FILE_BYTES or size == 0:
                     continue
                 if any(part in mp.folder_packet.packet.SKIP_FOLDERS for part in rel.split("/")[:-1]):
@@ -202,16 +269,37 @@ class Held:
                 r = self.files.get(rel)
                 if not r or (r["s"], r["m"]) != (size, mtime):
                     changed.append(rel)
+            if skipped["inaccessible"] and not self.root.is_dir():
+                raise OSError("the project folder cannot be reached; the index is kept as it was")
             with self.lock:
                 gone = [rel for rel in self.files if rel not in seen]
+            if skipped["inaccessible"]:                    # a folder that could not be listed does not show its files are gone
+                gone = [rel for rel in gone if not self.may_remain(rel)]
+            with self.lock:
                 self.saver.remove_files(gone)
                 for rel in gone:
                     self._set_file({"p": rel, "deleted": True})
             new = self._reindex(changed) if changed else 0
-            self.last_refresh = time.strftime("%Y-%m-%d %H:%M:%S")
-            return {"changed_files": len(changed), "deleted_files": len(gone), "new_chunks": new, "seconds": round(time.perf_counter() - t, 1)}
+            self.last_refresh, self.refreshed_at = time.strftime("%Y-%m-%d %H:%M:%S"), time.monotonic()
+            out = {"changed_files": len(changed), "deleted_files": len(gone), "new_chunks": new, "seconds": round(time.perf_counter() - t, 1)}
+            if waited:
+                out["waited_seconds"] = round(t - t0, 1)
+            return out
         finally:
             self.refreshing = False
+            self.refresh_lock.release()
+
+    def may_remain(self, rel):
+        """True unless this indexed file is known to be missing, or to be one a refresh would no longer index."""
+        if self.readable(rel):
+            return True
+        try:
+            (self.root / rel).stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return True
+        return False
 
     def readable(self, rel):
         """May the holder read this path? Only what a refresh would index: inside the root, no secret name or folder,
@@ -223,8 +311,10 @@ class Held:
             return False
         if mp.code_packet.secret_path(parts) or mp.code_packet.looks_secret(parts[-1]):
             return False
-        if any(p.lower() in {s.lower() for s in mp.folder_packet.packet.SKIP_FOLDERS} for p in parts[:-1]) or Path(rel).suffix.lower() not in mp.CODE:
+        if Path(rel).suffix.lower() not in mp.CODE:
             return False
+        if rel not in self.files and any(p.lower() in mp.folder_packet.packet.SKIP_FOLDERS for p in parts[:-1]):
+            return False                                   # an indexed file is in a folder such as Venv, which no refresh skips
         p = (self.root / rel).resolve()
         if not p.is_relative_to(self.root.resolve()) or p != self.root.resolve() / rel:
             return False
@@ -233,12 +323,25 @@ class Held:
         except OSError:
             return False
 
+    def refusal(self, rel):
+        """Why readable() said no. Only for an indexed file does it say whether the file is there."""
+        if rel in self.files and not os.path.lexists(self.root / rel):
+            return "the file is not on disk"
+        return "not an indexed text file, and not one the holder may read"
+
+    def spelled(self, rel):
+        """This path as the disk spells it: Windows opens SRC/Main.py as src/main.py, which must not get a second record."""
+        rel = rel.replace("\\", "/")
+        if rel in self.files or not self.readable(rel):
+            return rel
+        return (self.root / rel).resolve().relative_to(self.root.resolve()).as_posix()
+
     def current(self, rel):
         """True when the file on disk is the one that was indexed. A changed file is re-read first; a file not yet
         indexed is read only when a refresh would have indexed it too."""
         r = self.files.get(rel)
         if not self.readable(rel):
-            return False, "not an indexed text file, and not one the holder may read"
+            return False, self.refusal(rel)
         try:
             st = (self.root / rel).stat()
         except OSError:
@@ -246,21 +349,23 @@ class Held:
         if r and (r["s"], r["m"]) == (st.st_size, st.st_mtime_ns):
             return True, "unchanged since it was indexed"
         self._reindex([rel])
+        if r and self.files.get(rel) is r:
+            return False, "the file changed but could not be read"
         return True, "the file had changed; it was re-read just now"
 
     # ---- answers ----------------------------------------------------------------------------------------------
 
     def lines(self, rel, first, last):
-        rel = rel.replace("\\", "/")
+        rel = self.spelled(rel)
         ok, note = self.current(rel)
         r = self.files.get(rel)
         if not ok or not r:
-            return {"found": False, "note": note if not ok else "not an indexed text file"}
+            return {"found": False, "note": note if not ok else "the file could not be read"}
         got = {}
         for a, b, h in r["c"]:
             if b < first or a > last:
                 continue
-            for k, s in enumerate(body_of(self.texts[self.row[h]]).splitlines()):
+            for k, s in enumerate(body_of(self.texts[self.row[h]]).split("\n")):
                 if first <= a + k <= last:
                     got[a + k] = s
         return {"found": True, "path": rel, "note": note, "lines": [[n, got[n]] for n in sorted(got)]}
@@ -268,9 +373,9 @@ class Held:
     def fresh_lines(self, rel, first, last):
         """The same answer as lines(), but always from the file on disk: a restored size and time cannot hide an edit.
         Nothing is embedded and the index is left alone."""
-        rel = rel.replace("\\", "/")
+        rel = self.spelled(rel)
         if not self.readable(rel):
-            return {"found": False, "note": "not an indexed text file, and not one the holder may read"}
+            return {"found": False, "note": self.refusal(rel)}
         p = self.root / rel
         try:
             st = p.stat()
@@ -288,7 +393,7 @@ class Held:
         else:
             note = "the file had changed; it was re-read just now"
         return {"found": True, "path": rel, "note": note,
-                "lines": [[n, s] for n, s in enumerate(text.splitlines(), 1) if first <= n <= last]}
+                "lines": [[n, s] for n, s in enumerate(mp.code_packet.text_lines(text), 1) if first <= n <= last]}
 
     def confirm(self, rel, line, quote, margin=3):
         """Is this text really at this place? The check an agent runs on one finding instead of trusting a summary."""
@@ -302,23 +407,29 @@ class Held:
         return {"confirmed": mp.code_packet.has_quote(q, window), "on_that_exact_line": exact, **out}
 
     def find(self, needle, limit=20):
+        """Every line on which needle starts, each place counted once."""
         hits, total, seen = [], 0, set()
         for i, x in enumerate(self.texts):
-            body = body_of(x)
-            pos = body.find(needle)
+            start = x.find("\n") + 1             # the body, as body_of gives it, searched without a copy
+            pos = x.find(needle, start)
             if pos < 0:
                 continue
             places = self.where.get(self.hashes[i]) or []
-            if not places:
-                continue
-            rel, a, b = places[0]
-            n = a + body.count("\n", 0, pos)
-            if (rel, n) in seen:                 # the same line, met again in the overlapping next chunk
-                continue
-            seen.add((rel, n))
-            total += len(places)
-            if len(hits) < limit:
-                hits.append({"path": rel, "line": n, "text": body.splitlines()[n - a][:240], "identical_places": len(places)})
+            k = 0                                # lines of the body before pos
+            while places and pos >= 0:
+                k += x.count("\n", start, pos)
+                new = [(rel, a + k) for rel, a, _ in places if (rel, a + k) not in seen]
+                end = x.find("\n", pos)
+                if new:                          # else the same line, met again in the overlapping next chunk
+                    seen.update(new)
+                    total += len(new)
+                    if len(hits) < limit:
+                        line = x[max(start, x.rfind("\n", 0, pos) + 1):end if end >= 0 else None]
+                        hits.append({"path": new[0][0], "line": new[0][1], "text": line[:240], "identical_places": len(new)})
+                if end < 0:
+                    break
+                start, k = end + 1, k + 1
+                pos = x.find(needle, start)
         return {"places_in_all": total, "shown": hits}
 
     def ask(self, report, limit):
@@ -340,7 +451,7 @@ class Held:
                 continue
             rel, a, b = places[0]
             more = f"   (identical in {len(places) - 1} other places)" if len(places) > 1 else ""
-            block = f"\n### {rel} lines {a}-{b}{more}\n" + "\n".join(f"{a + k:5}  {mp.code_packet.clip(s)}" for k, s in enumerate(body_of(self.texts[i]).splitlines())) + "\n"
+            block = f"\n### {rel} lines {a}-{b}{more}\n" + "\n".join(f"{a + k:5}  {mp.code_packet.clip(s)}" for k, s in enumerate(body_of(self.texts[i]).split("\n"))) + "\n"
             if len(text.encode("utf-8")) + len(block.encode("utf-8")) > limit:
                 break
             text += block
@@ -370,7 +481,7 @@ class Held:
         Only chunks still in a file are ranked and, with code_first, only those in implementation files.
         When every permitted chunk is a candidate, the chunks and their keyword index are kept until a file changes.
         When there are more, up to the TABLE limits, the word counts of each chunk that was a candidate are.
-        Otherwise only the word counts of recent candidates are kept, up to TERM_CHARS."""
+        Otherwise the list of permitted chunks is. The word counts of recent candidates outlive a change, up to TERM_CHARS."""
         q = self.embed([report])[0].astype(np.float32)
         code_first = bool(code_first)
         with self.lock:
@@ -381,19 +492,19 @@ class Held:
                 searched = len(rows)
                 scores = (self.vec @ q)[rows].tolist()
             elif not table:
-                allowed = {rel for rel in self.files if not code_first or mp.implementation(rel)}
-                rows, places = [], []
-                for i, h in enumerate(self.hashes):
-                    place = next((p for p in self.where.get(h, ()) if p[0] in allowed), None)
-                    if place:
-                        rows.append(i)
-                        places.append(place)
+                rows, places = cache.get(("rows", code_first)) or ([], [])
                 if not rows:
-                    return {"chunks": [], "searched": 0, "ran_on": self.device}
-                if len(rows) > CANDIDATES:
-                    table = self._table(rows, places, code_first)
-                    if table:
-                        cache[("table", code_first)] = table
+                    allowed = {rel for rel in self.files if not code_first or mp.implementation(rel)}
+                    for i, h in enumerate(self.hashes):
+                        place = next((p for p in self.where.get(h, ()) if p[0] in allowed), None)
+                        if place:
+                            rows.append(i)
+                            places.append(place)
+                    if not rows:
+                        return {"chunks": [], "searched": 0, "ran_on": self.device}
+                    if len(rows) > CANDIDATES:
+                        table = self._table(rows, places, code_first)
+                        cache[("table", code_first) if table else ("rows", code_first)] = table or (rows, places)
             if table:
                 rows, file_number, row_number, make, kw = table
                 searched = len(rows)
@@ -411,7 +522,7 @@ class Held:
             # Two rows at one place would be ordered by score, which differs per report, so those are not kept.
             keep = len({c[:3] for c in found}) == searched and sum(len(c[3]) for c in found) <= CACHE_CHARS
             kw = mp.Keywords([mp.as_doc(c) for c in found], tokens=mp.code_words if code_first else mp.words,
-                             term_counts=None if keep else self.terms)
+                             term_counts=self.terms)
             if keep:
                 cache[code_first] = (rows, found, kw)
         meaning = sorted(range(len(scores)), key=lambda i: (-scores[i], i))
@@ -421,10 +532,13 @@ class Held:
             chosen = (found[i] for i in mp.fuse(kw.order(report), meaning))
         if code_first:
             chosen = mp.compact(chosen)
-        out, size = [], 0
+        out, size, sent = [], 0, {}
         for chunk in chosen:
-            out.append(chunk)
-            size += sum(len(mp.code_packet.clip(s).encode("utf-8")) + 8 for s in chunk[3].splitlines())
+            out.append(chunk)                              # whole: render may pass over the neighbour that shares its lines
+            seen = sent.setdefault(chunk[0], set())
+            for _, a, b, body in mp.unseen(chunk, seen):   # render shows a line once, so a repeated one fills nothing
+                seen.update(range(a, b + 1))
+                size += sum(len(mp.code_packet.clip(s).encode("utf-8")) + 8 for s in body.split("\n"))
             if size > limit:                               # the one that overflows goes too: render may shorten it
                 break
         return {"chunks": out, "searched": searched, "ran_on": self.device}
@@ -443,7 +557,7 @@ class Held:
             except Exception:
                 break
             answers.append(out)
-            size += sum(len(c[3]) for c in out["chunks"])
+            size += sum(len(c[3].encode("utf-8")) for c in out["chunks"])
             if size >= mp.BATCH_BYTES or time.perf_counter() - t >= BATCH_SECONDS:
                 break
         return {"answers": answers}
@@ -458,24 +572,49 @@ class Held:
             except OSError:
                 return False
             return self.copy_stamps[path] == (st.st_size, st.st_mtime_ns)
-        same = [p for p in self.copies.get(rel, []) if p != rel and current_stamp(p)] if current_stamp(rel) else []
-        return {"path": rel, "identical_files": len(same), "shown": same[:30],
-                "note": "from the tokenless count index; it is as fresh as that index" if self.copies else "no count index was loaded"}
+        known = current_stamp(rel)
+        same = [p for p in self.copies.get(rel, []) if p != rel and current_stamp(p)] if known else []
+        note = "from the tokenless count index; it is as fresh as that index" if self.copies else "no count index was loaded"
+        if self.copies and not known:
+            note = ("the count index has no current hash of this file, so copies cannot be told: it changed since the count, "
+                    "is not in it under this path, or had no other file of its size")
+        return {"path": rel, "identical_files": len(same), "shown": same[:30], "note": note}
 
     def status(self):
         return {"live": True, "refreshing": self.refreshing, "files": len(self.files), "chunks": len(self.hashes), "ram_mb": round(self.ram_mb()),
                 "asked": self.asked, "last_refresh": self.last_refresh, "card": self.device, "card_held": self.gpu is not None,
                 "card_loads_seconds": self.gpu_load_seconds[-5:], "card_loads": len(self.gpu_load_seconds), "card_releases": self.gpu_releases,
-                "card_idle_seconds": round(time.monotonic() - self.gpu_used)}
+                "card_idle_seconds": round(time.monotonic() - self.gpu_used),
+                "last_refresh_age_seconds": None if self.refreshed_at is None else round(time.monotonic() - self.refreshed_at),
+                "keeper_error": self.keeper_error, "card_keeper_error": self.card_keeper_error}
 
 
 CANNOT_START = 2                          # exit code for an error that every start would repeat; argparse uses it too
 
 
+def listen(port):
+    """The server, without its handler. A port in use is an OSError. Windows would let two programs listen on one port,
+    so a fixed port is tried first; a strict bind would also refuse it for minutes after a holder there has ended."""
+    if port:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+        except OSError:
+            pass                              # nobody answers there
+        else:
+            raise OSError("another program listens on it")
+    return ThreadingHTTPServer(("127.0.0.1", port), None)
+
+
 def start(a):
+    try:                                      # before the index is loaded: a port in use stays in use at every start
+        server = listen(a.port)               # its handler is set below
+    except (OSError, OverflowError) as exc:
+        print(f"start: the holder cannot start: port {a.port}: {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(CANNOT_START) from exc
     try:
         held = Held(a.root, a.index, a.model, a.count)
     except (SystemExit, FileNotFoundError, NotADirectoryError, ModuleNotFoundError, ValueError, KeyError, TypeError, EOFError) as exc:
+        server.server_close()
         print(f"start: the holder cannot start: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         raise SystemExit(CANNOT_START) from exc
     res = reservation.Reservation(a.index)
@@ -490,14 +629,28 @@ def start(a):
     d = Path(a.index)
 
     note_lock = threading.Lock()
+    done = threading.Event()                                # set on stop: the keepers end and LIVE.json is not written again
 
     def note():
       with note_lock:                                       # the request handler and the card keeper both write it
+        if done.is_set():
+            return
         n = {"pid": os.getpid(), "port": server.server_address[1], "token": ticket, "root": str(Path(a.root).resolve()),
              "reserved": res.notes, "loaded_in_seconds": round(held.load_seconds, 1), "since": since, **held.status()}
         tmp = d / "LIVE.json.tmp"
-        tmp.write_text(json.dumps(n, indent=1), encoding="utf-8")
-        os.replace(tmp, d / "LIVE.json")
+        tmp.unlink(missing_ok=True)                         # one left by a killed holder would keep its own mode
+        with open(tmp, "w", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as fh:    # it holds the token
+            fh.write(json.dumps(n, indent=1))
+        replace_file(tmp, d / "LIVE.json")
+
+    def drop_note():
+        """Remove LIVE.json, unless another holder on this index has written its own since."""
+        try:
+            if json.loads((d / "LIVE.json").read_text(encoding="utf-8"))["token"] != ticket:
+                return
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        (d / "LIVE.json").unlink(missing_ok=True)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -509,7 +662,9 @@ def start(a):
             held.asked += 1
             try:
                 length = int(self.headers.get("Content-Length") or 0)
-                if self.path == "/chunks-many" and not 0 <= length <= 2 * mp.BATCH_BYTES:
+                if length < 0:                              # read(-1) would wait until the client hangs up
+                    raise ValueError("Content-Length is negative")
+                if self.path == "/chunks-many" and length > 2 * mp.BATCH_BYTES:
                     raise ValueError("the batch is too large")
                 b = json.loads(self.rfile.read(length) or b"{}")
                 if self.path == "/stop":
@@ -525,8 +680,10 @@ def start(a):
                        "/copies": lambda: held.copies_of(b["path"]),
                        "/refresh": lambda: {**held.refresh(), "batch_reports": mp.BATCH_REPORTS},   # says /chunks-many is here
                        "/status": held.status}[self.path]()
-            except (KeyError, ValueError, TypeError, AttributeError) as exc:
+            except (KeyError, ValueError, TypeError, AttributeError, OverflowError) as exc:
                 return self._send({"error": f"missing, unknown or malformed: {exc}"}, 400)
+            except Exception as exc:                        # the card or the disk failed: say so instead of hanging up
+                return self._send({"error": f"{type(exc).__name__}: {exc}"}, 500)
             self._send(out)
             if self.path == "/refresh":
                 note()
@@ -539,20 +696,28 @@ def start(a):
             self.end_headers()
             self.wfile.write(data)
 
-    server = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    server.RequestHandlerClass = Handler
     since = time.strftime("%Y-%m-%d %H:%M:%S")
     note()
     ram = held.ram_mb()
     print(f"LIVE: {len(held.files):,} files, {len(held.hashes):,} chunks in {ram:,.0f} MB of RAM (limit {a.ram_mb:,} MB), loaded from the SSD copy in "
           f"{held.load_seconds:.1f}s, card {held.device}, port {server.server_address[1]}" + (" | OVER THE RAM LIMIT" if ram > a.ram_mb else ""), flush=True)
 
+    def survived(what, exc):
+        """One line in holder.log and the last error in status(); the thread carries on with its next tick."""
+        text = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {type(exc).__name__}: {exc}"
+        setattr(held, what, text)
+        print(f"{what.replace('_', ' ')}: {text}; the next tick tries again", flush=True)
+
     def keeper():
-        while True:
-            time.sleep(a.every)
-            r = held.refresh()
-            note()
-            if r.get("changed_files") or r.get("deleted_files"):
-                print(f"refresh {held.last_refresh}: {r}", flush=True)
+        while not done.wait(a.every):
+            try:
+                r = held.refresh(wait=False)                # a refresh already running covers this tick
+                note()
+                if r.get("changed_files") or r.get("deleted_files"):
+                    print(f"refresh {held.last_refresh}: {r}", flush=True)
+            except Exception as exc:                        # a failed tick must not end automatic refreshes
+                survived("keeper_error", exc)
     if a.every > 0:
         threading.Thread(target=keeper, daemon=True).start()
 
@@ -560,23 +725,39 @@ def start(a):
         """Free the card after --gpu-idle seconds without an embedding, and force-shut a stalled card: an embedding
         that runs --card-timeout seconds past its allowance ends the process hard (exit 3), so `holder.py keep`
         brings it back from the SSD copy in about a second with the card's memory freed by the system."""
-        while True:
-            time.sleep(1.0)
+        while not done.wait(1.0):
             over, n = held.stalled(a.card_timeout, 0.05)       # checked first: a stall matters more than idleness
             if over:
                 print(f"card stalled: an embedding of {n} texts ran {over:.0f}s past its allowance; force-shut (exit 3)", flush=True)
-                (d / "LIVE.json").unlink(missing_ok=True)
+                done.set()                                 # no notice is started from here on; one being written ends first
+                if note_lock.acquire(timeout=2):
+                    note_lock.release()
+                try:
+                    drop_note()
+                except OSError:
+                    pass                                   # the exit matters more than the notice
                 os._exit(3)
-            if a.gpu_idle > 0 and held.release_gpu(a.gpu_idle):
-                print(f"card released after {a.gpu_idle}s idle (loads so far {held.gpu_load_seconds})", flush=True)
-                note()
+            try:
+                if a.gpu_idle > 0 and held.release_gpu(a.gpu_idle):
+                    print(f"card released after {a.gpu_idle}s idle (loads so far {held.gpu_load_seconds})", flush=True)
+                    note()
+            except Exception as exc:                        # the watchdog must outlive a failed release or notice
+                survived("card_keeper_error", exc)
     threading.Thread(target=card_keeper, daemon=True).start()
     try:
         server.serve_forever()
     finally:
-        held.saver.close()
+        with note_lock:
+            done.set()
+        server.server_close()
+        # A re-index may be writing to the SSD copy. The lock is kept to the end, or the exit would cut a later write.
+        held.lock.acquire(timeout=30)
+        try:
+            held.saver.close()
+        except Exception as exc:                            # still a stop: keep must not start the holder again
+            print(f"stop: the last write failed: {type(exc).__name__}: {exc}; the next refresh does that part again", flush=True)
         res.release()
-        (d / "LIVE.json").unlink(missing_ok=True)
+        drop_note()
         print("stopped: LIVE.json removed", flush=True)
 
 

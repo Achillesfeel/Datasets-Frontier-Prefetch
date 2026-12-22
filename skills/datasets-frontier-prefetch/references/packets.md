@@ -72,6 +72,7 @@ Try one real brief or small folder before you broaden the run.
 - It skips files over 1,000,000 bytes and files with a zero byte in the first 8,192 bytes.
 - It skips unreadable-by-rule test files without listing them.
 - `ok: true` does not mean complete. The row's `dropped` field covers size cuts only.
+- The packet names the first 10 test files dropped for size and counts the rest. The row's `dropped` field names them all.
 - Open the packet and read **Not found** and **Not included** every time.
 - A `No source excerpt fits` warning means the packet holds no source. Raise the limit or narrow the brief.
 
@@ -90,7 +91,7 @@ python -I -B scripts/packet.py --list-file "WORK/briefs.jsonl" --jsonl
 - Paths in the list start from the current folder, not the list file.
 - Give each brief its own `out`. Briefs in one folder otherwise share `PREFETCH.md`, and the last one wins.
 - Do not combine `--list-file` with `--root`, `--brief` or `--out`.
-- Consecutive briefs with the same root share a file listing and cached test text.
+- Consecutive briefs with the same root share a file listing and cached test text. A path that is not found gets a fresh listing, but a bare label such as `Step:2` does not.
 - The cache checks file identity, size and modification time. Matching metadata does not prove unchanged content, so start a new command after test files change.
 
 ## Folder packets
@@ -105,7 +106,9 @@ python -I -B scripts/packet.py --list-file "WORK/briefs.jsonl" --jsonl
 - `shown` counts files with any content shown, not files shown whole. Check each heading.
 - Before calling anything missing, count what the packet reached against what exists, starting with its last line. A sweep that stopped short has not looked everywhere.
 - The packet prints the folder path as you typed it. Use a relative path to keep local locations out.
-- Folders with the same name gain their parent's name. Use separate output folders if the parents also match, or one packet replaces the other.
+- Folders with the same name gain their parent's name. A name that is still taken, ignoring case, gains `-2`, `-3` and so on. Read each row's `out`.
+- Folder packets already in `--out-dir` are left out of the scan when `--out-dir` is inside the chosen folder.
+- A folder that cannot be listed or a file that cannot be measured is counted in `unreadable_skipped`. The first three are named near the top of the packet.
 
 ## Encoding and clipping
 
@@ -123,15 +126,15 @@ python -I -B scripts/packet.py --list-file "WORK/briefs.jsonl" --jsonl
 - Exit 2 means the script refused the input and built nothing.
 - An empty brief, a missing root or no readable named file fails that row.
 - `packet.py` needs an existing output folder. `folder_packet.py` creates one.
-- Both scripts replace an earlier packet of their own type without asking. They refuse other existing files.
+- Both scripts replace an earlier packet of their own type without asking. They refuse other existing files. `packet.py` also refuses to write over the brief itself.
 - A `note` appears when the source exceeds 60,000 bytes. It recommends a bare-agents run and blocks nothing.
 - Code packets record their build time. Rebuild after the source changes.
 
 ## Secrets
 
 - Both scripts check names only, ignoring case. They do not scan contents.
-- They skip `.env`, `.env.*`, `*.env`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `*.jks`, `*.keystore`, `*.kdbx`, `id_rsa*`, `credentials*`, `secrets*`, `*.token`, `token.json`, `tokens.json`, `client_secret*.json`, `service-account*.json`, `.netrc`, `.npmrc` and `.pypirc`.
-- They skip `credentials`, `.ssh`, `.aws` and `.gnupg` folders below the root. They do not check the root's own name, so never choose one of these as the root.
+- They skip `.env`, `.env.*`, `*.env`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `*.jks`, `*.keystore`, `*.kdbx`, `id_rsa*`, `id_dsa*`, `id_ecdsa*`, `id_ed25519*`, `deploy_key`, `*.ppk`, `*.p8`, `credentials*`, `secrets*`, `*.token`, `token.json`, `tokens.json`, `client_secret*.json`, `service-account*.json`, `.netrc`, `.npmrc`, `.pypirc`, `.htpasswd`, `.git-credentials`, `.pgpass`, `.dockercfg`, `*.tfvars` and `*.tfvars.json`.
+- They skip `credentials`, `.ssh`, `.aws`, `.gnupg` and `.kube` folders below the root. They do not check the root's own name, so never choose one of these as the root.
 - Code packets list a named secret under **Not included**. Folder packets count skipped files and folders in `secrets_skipped`.
 - An ordinary file name proves nothing. A key inside `notes.md` goes straight into the packet.
 - Read the packet before you share it.

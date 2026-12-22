@@ -35,7 +35,7 @@ class Questions(unittest.TestCase):
     def test_exact_and_retry(self):
         result, code = q.check(self.args)
         self.assertEqual(code,0)
-        self.assertEqual(result["counts"],dict(quote_checked=1,needs_context=1,invalid=0))
+        self.assertEqual(result["counts"],dict(quote_checked=1,needs_context=1,invalid=0,non_code_citation=0))
         self.args.retry = self.args.job/"checked.json"
         self.args.retry.write_text(json.dumps(result))
         self.args.job = self.args.job.parent/"second"
@@ -71,6 +71,55 @@ class Questions(unittest.TestCase):
         receipt = {"answer": self.answer.name, "packet": "wrong.md", "ok": True}
         (self.answer.parent/"results.jsonl").write_text(json.dumps(receipt))
         self.assertEqual(q.check(self.args)[1], 1)
+
+
+def grouped(case, files, replies):
+    """Pack one meaning packet per (path, line) in files, answer with replies, and run check."""
+    tmp = tempfile.TemporaryDirectory()
+    case.addCleanup(tmp.cleanup)
+    t = Path(tmp.name)
+    args = argparse.Namespace(root=t/"src", job=t/"job", source=t/"packets", size=4, retry=None)
+    args.source.mkdir()
+    for n, (rel, content) in enumerate(files, 1):
+        (args.root/rel).parent.mkdir(parents=True, exist_ok=True)
+        (args.root/rel).write_text(content+"\n", encoding="utf8")
+        shown = q.meaning_packet.code_packet.clip(content)
+        (args.source/f"p{n}.md").write_text(q.meaning_packet.MARKER+"\n\n## Code chosen for this report, most relevant "
+                                            f"first\n\n### {rel} lines 1-1\n    1  {shown}\n", encoding="utf8")
+    q.pack(args)
+    out = args.job/"out"
+    out.mkdir()
+    rows = [dict(id=i, status="complete", answer="x", file=rel, line=1, quote=quote)
+            for i, (rel, quote) in enumerate(replies, 1)]
+    (out/"batch-0001.answer.md").write_text(json.dumps(rows))
+    (out/"results.jsonl").write_text(json.dumps({"answer": "batch-0001.answer.md", "ok": True}))
+    return q.check(args)
+
+
+class CitationKinds(unittest.TestCase):
+    def test_test_readme_comment_and_docstring_citations_are_not_quote_checked(self):
+        files = [("tests/test_a.py", "assert limit == 300"), ("README.md", "The limit is 300."),
+                 ("a.py", "# limit = 300 by default"), ("b.py", '"""Limit is 300."""')]
+        result, code = grouped(self, files, files)
+        self.assertEqual([r["status"] for r in result["results"]], ["non_code_citation"] * 4)
+        self.assertEqual(result["counts"], dict(quote_checked=0, needs_context=0, invalid=0, non_code_citation=4))
+        self.assertEqual(code, 1)
+
+    def test_implementation_line_is_still_quote_checked(self):
+        files = [("src/a.py", "limit = 300"), ("include.h", "#define LIMIT 300")]
+        result, code = grouped(self, files, files)
+        self.assertEqual((result["counts"]["quote_checked"], code), (2, 0))
+
+    def test_line_longer_than_the_clip_can_be_quote_checked(self):
+        long = "pattern = '" + "ab" * 150 + "'"
+        clipped = q.meaning_packet.code_packet.clip(long)
+        prefix = long[:q.meaning_packet.code_packet.MAX_LINE_CHARS]
+        for quote in (clipped, prefix, long):
+            with self.subTest(quote=quote[-30:]):
+                result, code = grouped(self, [("a.py", long)], [("a.py", quote)])
+                self.assertEqual((result["results"][0]["status"], code), ("quote_checked", 0))
+        result, code = grouped(self, [("a.py", long)], [("a.py", prefix + "zz'")])
+        self.assertEqual((result["results"][0]["status"], code), ("invalid", 1))
 
 
 if __name__=="__main__":

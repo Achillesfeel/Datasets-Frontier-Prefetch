@@ -16,7 +16,7 @@ No step here spends model tokens. Local work still uses disk, RAM and processor 
 |---|---|---|
 | Count | Read access to the tree | The report distinguishes verified copies from unchecked files |
 | `open` | Owner's approval for a background process, storage and GPU use | `status` shows `held` and `live` as true |
-| `--reserve` | Authority to reserve memory and prevent sleep | The `reserved` notes in `LIVE.json` show what took effect |
+| `--reserve` | Authority to reserve memory and prevent sleep | The `reserved` notes in `LIVE.json` show what took effect, and name each index file that could not be reserved |
 | Packets | Approval to write packets and use the GPU | `packets` holds output for your report |
 | `status`, `compare` | Read access | You get one JSON object |
 | `changed`, `check` | Lane access, as both can update the index | You get counts or verdicts |
@@ -31,6 +31,8 @@ python -I -B scripts/count.py report COUNT --depth 1
 
 - The count needs no model. It hashes only eligible files that share a size with another file.
 - It counts secret-looking names but never opens those files.
+- `--seconds N`, or a file named `STOP` in `COUNT`, stops the hashing. Files already being read are finished and saved, so the next build carries on.
+- One build at a time may use `COUNT`. A second one exits 2.
 - "No known copy" does not prove a file is unique. Check the files themselves before deleting anything.
 - "Has a copy outside" can mean the copy is in another folder that is also going. Before a delete, check each copy against the folders that are staying.
 - A file count does not prove that a repository's git history is held elsewhere. Before a delete, look up each of its ref tips in a copy that is staying.
@@ -61,6 +63,7 @@ python -I -B scripts/meaning_packet.py --live-index LANE/index --root project --
 ```
 
 - A live batch refreshes once. Finish your edits first, and run the batch again after later edits.
+- A refresh that meets a running one waits for it (up to 240 seconds), then runs its own, so it includes every edit made before the call.
 - Open one packet and confirm a line from it before you add more reports.
 
 ```bash
@@ -94,6 +97,7 @@ A lane manages `holder.py keep` for you. For a separately built index use `pytho
 - The holder loads the model at start, then frees the GPU after 30 idle seconds. The index stays in RAM.
 - The next packet, `ask` or new chunk reloads the model on demand.
 - In `status`, `holder.card` names the device and `holder.card_held` shows whether the model is loaded.
+- `holder.last_refresh_age_seconds` is the time since the last successful refresh. `holder.keeper_error` and `holder.card_keeper_error` show the last error each background thread survived, with its time. A large age with an error means automatic refreshes are failing; read `holder.log`.
 - `--gpu-idle 120` waits longer before release. `--gpu-idle 0` keeps the model loaded, so ask first on a shared computer.
 - `--reserve` asks Windows to lock the index pieces, pin memory and keep the computer awake. It does not lock the project.
 
@@ -114,7 +118,7 @@ python -I -B scripts/index.py build project LANE/index --model MODEL --seconds 6
 - Pass the same `--model MODEL` to `open`.
 - Stop a build with `--seconds N`, a file named `STOP` in the index folder, or Ctrl-C. The next `build` carries on.
 - `--max-tokens` defaults to 256. Shorter is faster and finds less. On one card with one small model, 128 tokens gave 385 chunks a second and placed 30 of 54 bugs, 256 gave 174 and 35, and 512 gave 56 and 41 (meaning ranking alone). Use 256 to map a big tree, and 512 where finding the exact code matters.
-- Save findings as UTF-8, one per line, with tabs between path, line and quoted words.
+- Save findings as UTF-8, one per line, with tabs between path, line and quoted words. A line starting with `#` is a comment, unless it is a full row for a file whose name starts with `#`.
 
 ```text
 src/app.py	12	def main
@@ -163,14 +167,17 @@ These numbers are from one tree of 320,000 files and 12 GB on one laptop, measur
 
 ## When something fails
 
-- **`held` is false.** Read `why_not_held`, then `index.log` or `holder.log` in the lane. Close the lane, fix the cause and open it again.
+- **`held` is false.** Read `why_not_held`, then `index.log` or `holder.log` in the lane. Close the lane, fix the cause and open it again. When the holder is not live within 300 seconds, `open` stops it with every process it started. If `why_not_held` says the holder is not confirmed stopped, check the processes it names first.
 - **`held` is true but `live` is false.** Pause the batch. The holder may be restarting, so check `status` again.
 - **`held` is false but `live` is true.** `close` will not stop this holder. The owner can run `python -I -B scripts/bridge.py LANE/index stop`.
-- **Exit 3 from `lane.py`.** The lane is in the wrong state or a holder notice exists. Do not delete `LIVE.json` to get past it.
-- **Exit 4 from `lane.py`.** The folder has no `LANE.json`.
-- **Exit 7 from `open`.** The count failed. Read `count.log`.
-- **Exit 7 from `close`.** The lane stays open. The owner must confirm the holder has ended before removing a stale notice.
-- **Exit 3 or 4 from `bridge.py`.** Exit 3 means no live holder answers. Exit 4 means the holder refused the request.
+- **The project folder is away.** When the root cannot be reached, a refresh fails and the index is kept as it was. Files in a folder that cannot be listed stay indexed until they are known to be missing.
+- **`cannot start: port ...`.** Another program listens on the port given to `holder.py --port`. `holder.py` exits 2 before it loads the index and `keep` does not try again. Leave `--port` out to get a free one.
+- **Exit 3 from `lane.py`.** The lane is in the wrong state, another `open` of it is still running or a holder notice exists. Do not delete `LIVE.json` to get past it.
+- **Exit 4 from `lane.py`.** The folder has no `LANE.json`, or the file is damaged.
+- **Exit 7 from `open`.** The count failed, or `LANE.json` could not be written. Read `error`, then `count.log`.
+- **Exit 7 from `check`.** The output file could not be written. The results are still in the printed JSON.
+- **Exit 7 from `close`.** The lane stays open. Read `error`. The page could not be written, `LIVE.json` is damaged or the holder has not stopped. The owner must confirm the holder has ended before removing a stale notice. When `close` can confirm that itself, it says so at once and names the file to remove.
+- **Exit 2, 3 or 4 from `bridge.py`.** Exit 2 means bad usage, including too many arguments: quote any text with spaces, because a quote the shell split up is refused. Exit 3 means no live holder answers, or `LIVE.json` or the answer is broken. Exit 4 means the holder refused the request.
 - **Packages seem missing.** `-I` ignores user-site packages. Use a Python environment that contains the optional parts.
 
 ## Limits

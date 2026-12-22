@@ -63,6 +63,19 @@ class Vec:
         return float(self.x)
 
 
+def shown_lines(packet):
+    """[(path, line number, text)] of every numbered line in a packet, checking each heading against its lines."""
+    out = []
+    for block in packet.split("\n### ")[1:]:
+        head, *body = block.rstrip("\n").split("\n")
+        rel, span = head.rsplit(" lines ", 1)
+        a, b = map(int, span.split("-"))
+        got = [(rel, int(line[:5]), line[7:]) for line in body]
+        assert [n for _, n, _ in got] == list(range(a, b + 1)), head
+        out += got
+    return out
+
+
 class MeaningPacket(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -106,6 +119,59 @@ class MeaningPacket(unittest.TestCase):
         self.assertNotIn("guide.md",text)
         self.assertFalse(bad["ok"])
         self.assertIn("docs/guide.md",{c[0] for c in mp.chunks(self.root)})
+
+    def test_left_over_space_takes_later_chunks_that_fit_in_rank_order(self):
+        first = ("a.py", 1, 10, "\n".join(f"a{i} = {i}" for i in range(10)))
+        large = ("b.py", 1, 40, "\n".join("b" * 70 for _ in range(40)))
+        small = ("c.py", 1, 3, "c1 = 1\nc2 = 2\nc3 = 3")
+        last = ("d.py", 1, 2, "d1 = 1\nd2 = 2")
+        text = mp.render([first, large, small, last], 1000)
+        self.assertNotIn("### b.py", text)
+        self.assertLess(text.index("### a.py"), text.index("### c.py"))
+        self.assertLess(text.index("### c.py"), text.index("### d.py"))
+        self.assertLessEqual(len(text.encode("utf-8")), 1000)
+
+    def test_no_source_line_is_shown_twice_without_code_first(self):
+        source = [f"average_{i} = rows[{i}]" for i in range(1, 201)]
+        make(self.root, {"big.py": "\n".join(source) + "\n"})
+        r = self.report("a.md", "average rows")
+        for code_first in (False, True):
+            row = mp.build_all(self.root, [r], self.out, 4_000, 24_000, code_first=code_first)[0]
+            self.assertTrue(row["ok"])
+            for path, limit in ((self.out / "a.md", 4_000), (self.out / "wide" / "a.md", 24_000)):
+                self.assertLessEqual(len(path.read_bytes()), limit)
+                lines = [x for x in shown_lines(path.read_text(encoding="utf-8")) if x[0] == "big.py"]
+                self.assertEqual([x for x in lines if x[2] != source[x[1] - 1]], [])
+                self.assertEqual(len(lines) - len({x[1] for x in lines}), 0, "source lines shown twice")
+            self.assertEqual({x[1] for x in lines}, set(range(1, 201)))      # the wide packet lost none of them
+
+    def test_overlapping_chunks_from_the_holder_are_trimmed_too(self):
+        body = [f"x{i} = {i}" for i in range(1, 101)]
+        picked = [["a.py", a, b, "\n".join(body[a - 1:b])] for a, b in ((31, 70), (1, 40), (61, 100), (31, 70))]
+        text = mp.render(picked, 24_000)
+        self.assertEqual([line for line in text.split("\n") if line.startswith("###")],
+                         ["### a.py lines 31-70", "### a.py lines 1-30", "### a.py lines 71-100"])
+        self.assertEqual(sorted(n for _, n, _ in shown_lines(text)), list(range(1, 101)))
+
+    def test_lines_of_a_chunk_that_did_not_fit_are_still_shown_by_its_neighbour(self):
+        body = ["b" * 70] * 30 + [f"x{i} = {i}" for i in range(31, 71)]
+        picked = [("a.py", 1, 1, "a = 1"), ("b.py", 1, 40, "\n".join(body[:40])), ("b.py", 31, 70, "\n".join(body[30:]))]
+        text = mp.render(picked, 1_000)
+        self.assertNotIn("lines 1-40", text)
+        self.assertIn("### b.py lines 31-70\n   31  x31 = 31\n", text)
+
+    def test_a_report_that_matches_nothing_is_an_explicit_miss(self):
+        rr = [self.report("normal.md", "average rows"), self.report("none.md", "xylophone quantum"),
+              self.report("asks.md", "Why does the zorbulator flicker when it is cold?")]
+        good, none, asks = mp.build_all(self.root, rr, self.out, 8000, 0)
+        self.assertTrue(good["ok"])
+        for row in (none, asks):
+            self.assertFalse(row["ok"])
+            self.assertTrue(row["no_match"])
+            self.assertIn("no matching keywords", row["error"])
+        self.assertFalse((self.out / "none.md").exists())
+        code, out = run("--root", str(self.root), "--report", str(rr[1]), "--out-dir", str(self.out), "--keywords-only")
+        self.assertEqual((code, json.loads(out)[0]["no_match"]), (1, True))
 
     def test_keywords_find_the_code_a_report_is_about(self):
         self.report("zero.md", "The average of an empty list of rows crashes with a division by zero.\n")

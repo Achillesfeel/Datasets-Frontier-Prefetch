@@ -2,6 +2,7 @@
 import argparse
 from datetime import datetime, timezone
 import fnmatch
+import itertools
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import sys
 
 MAX_FILE_BYTES = 1_000_000
 MAX_TEST_LINES = 5
+MAX_DROPPED_TESTS = 10  # test files listed by name when dropped for size; the rest are counted
 MAX_LINE_CHARS = 240  # a longer line is cut, with a note
 NARROWER_SPANS = (20, 15, 12)  # tried in turn when the packet is too large, before an excerpt is dropped
 DEFAULT_TESTS = ("tests/**/*.py", "**/test_*.py", "**/*_test.py", "**/*.test.*", "**/*.spec.*")
@@ -26,10 +28,17 @@ def has_quote(quote, text):
         return False
     left = r"(?<!\w)" if re.match(r"\w", quote[0]) else ""
     right = r"(?!\w)" if re.match(r"\w", quote[-1]) else ""
+    # A three-digit group that starts with 0 can only be part of a number such as 1,000. Other commas may be a list.
     if quote[-1].isdigit():
-        right += r"(?!\.\d)"
+        right += r"(?!\.\d)(?!,0\d\d(?!\d))"
+    elif re.search(r"\d\.\Z", quote):
+        right += r"(?!\d)"
     if quote[0].isdigit():
         left += r"(?<!\d\.)"
+        if re.match(r"0\d\d(?!\d)", quote):
+            left += r"(?<!\d,)"
+    elif re.match(r"\.\d", quote):
+        left += r"(?<!\d)"
     return re.search(left + re.escape(quote) + right, text) is not None
 
 
@@ -49,8 +58,9 @@ def on_windows():
     return os.name == "nt"
 # Keep punctuation in folder names (including Windows sandbox directories).
 # Splitting at '#' could select a different file with the same trailing path.
+# No file system takes a name over 255 characters. The two limits keep a long run of '#' or '{}' from taking hours.
 PATH_RX = re.compile(
-    r"(?<![\w@.\-/\\:])((?:[A-Za-z]:(?!\d+\b))?(?:[\w.\-\[\]+~#!{}]*[/\\])*[\w.\-\[\]+~]+)(?::(\d+))?"
+    r"(?<![\w@.\-/\\:])((?:[A-Za-z]:(?!\d+\b))?(?:[\w.\-\[\]+~#!{}]{0,255}[/\\]){0,128}[\w.\-\[\]+~]+)(?::(\d+))?"
 )
 
 
@@ -82,16 +92,19 @@ def names_a_file(path, line):
 
 
 SECRET_NAMES = (".env", ".env.*", "*.env", "*.pem", "*.key", "*.pfx", "*.p12", "*.jks", "*.keystore", "*.kdbx",
-                "id_rsa*", "credentials*", "secrets*", "*.token", "token.json", "tokens.json", "client_secret*.json",
-                "service-account*.json", ".netrc", ".npmrc", ".pypirc")
-SECRET_FOLDERS = frozenset(("credentials", ".ssh", ".aws", ".gnupg"))
+                "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", "deploy_key", "*.ppk", "*.p8",
+                "credentials*", "secrets*", "*.token", "token.json", "tokens.json", "client_secret*.json",
+                "service-account*.json", ".netrc", ".npmrc", ".pypirc", ".htpasswd", ".git-credentials", ".pgpass",
+                ".dockercfg", "*.tfvars", "*.tfvars.json")
+SECRET_RX = re.compile("|".join(fnmatch.translate(pattern) for pattern in SECRET_NAMES))
+SECRET_FOLDERS = frozenset(("credentials", ".ssh", ".aws", ".gnupg", ".kube"))
 SECRET_REASON = "looks like a secret; not opened"
 SKIP_FOLDERS = frozenset((".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".tox", ".nox",
                           ".mypy_cache", ".pytest_cache", ".ruff_cache"))
 
 
 def looks_secret(name):
-    return any(fnmatch.fnmatchcase(name.lower(), pattern) for pattern in SECRET_NAMES)
+    return SECRET_RX.match(name.lower()) is not None
 
 
 def secret_path(parts):
@@ -118,7 +131,10 @@ def locate(root, path):
         return None, "absolute path; only paths under the root are read"
     if secret_path(norm.split("/")):
         return None, SECRET_REASON
-    target = (root / norm).resolve()
+    try:
+        target = (root / norm).resolve()
+    except RuntimeError:  # a link that leads back to itself, before Python 3.13
+        return None, "not found"
     if not target.is_relative_to(root):
         return None, "outside the root"
     rel = target.relative_to(root)
@@ -159,11 +175,22 @@ def glob_rx(pattern):
     return re.compile("".join(out) + r"\Z")
 
 
+def matching(tree, globs):
+    patterns = [glob_rx(g) for g in globs]
+    return [rel for rel in tree if any(p.match(rel) for p in patterns)]
+
+
+def file_stamp(st):
+    return st.st_mtime_ns, st.st_size, st.st_ino
+
+
 class Batch:
     """One listing for consecutive briefs in a stable root. Never reused across commands."""
     def __init__(self):
         self.root = None
         self.tests = {}
+        self.places = {}  # listed path -> (stamp, what locate gave)
+        self.matched = {}  # globs -> the listed paths they match
         self.room = 16_000_000
 
     def tree_for(self, root):
@@ -171,12 +198,31 @@ class Batch:
             self.tree = walk(root)
             self.root = root
             self.tests.clear()
+            self.places.clear()
+            self.matched.clear()
             self.room = 16_000_000
         return self.tree
 
-    def read_test(self, path):
-        st = path.stat()
-        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+    def test_paths(self, globs):
+        key = tuple(globs)
+        if key not in self.matched:
+            self.matched[key] = matching(self.tree, globs)
+        return self.matched[key]
+
+    def locate_test(self, rel):
+        """(path or None, stat), located again only when the file at that place has changed."""
+        try:
+            st = (self.root / rel).stat()
+        except OSError:
+            return locate(self.root, rel)[0], None
+        seen = self.places.get(rel)
+        if not seen or seen[0] != file_stamp(st):
+            seen = self.places[rel] = (file_stamp(st), locate(self.root, rel)[0])
+        return seen[1], st
+
+    def read_test(self, path, st=None):
+        st = st or path.stat()
+        stamp = file_stamp(st)
         cached = self.tests.get(path)
         if cached and cached[0] == stamp:
             return cached[1]
@@ -193,18 +239,21 @@ def test_mentions(root, tree, globs, wanted, batch=None):
     if not stems:
         return []
     word = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(s) for s in stems) + r")(?!\w)")
-    patterns = [glob_rx(g) for g in globs]
     found = []
-    for rel in tree:
-        if rel in wanted or not any(p.match(rel) for p in patterns):
+    for rel in batch.test_paths(globs) if batch else matching(tree, globs):
+        if rel in wanted:
             continue
-        rel, reason = locate(root, rel)
+        rel, st = batch.locate_test(rel) if batch else (locate(root, rel)[0], None)
         if rel is None:
             continue
-        body = batch.read_test(root / rel) if batch else read_lines(root / rel)[0]
+        body = batch.read_test(root / rel, st) if batch else read_lines(root / rel)[0]
         if body is None:
             continue
-        hits = [(n, text) for n, text in enumerate(body, 1) if word.search(text)][:MAX_TEST_LINES]
+        whole = "\n".join(body)
+        if not any(s in whole for s in stems):  # a plain search rules out most files; the pattern is far slower
+            continue
+        matching_lines = ((n, text) for n, text in enumerate(body, 1) if word.search(text))
+        hits = list(itertools.islice(matching_lines, MAX_TEST_LINES))
         if hits:
             found.append((rel, hits))
     return found
@@ -219,10 +268,16 @@ def read_lines(p):
         text, bad = data.decode("utf-8"), False
     except UnicodeDecodeError:
         text, bad = data.decode("utf-8", errors="replace"), True
-    out = text.removeprefix("\ufeff").split("\n")
+    return text_lines(text.removeprefix("\ufeff")), None, bad
+
+
+def text_lines(text):
+    """A file's lines as git and editors number them: split at LF only, with each trailing CR dropped.
+    str.splitlines() also splits at form feeds, \\x1c to \\x1e, \\x85, U+2028 and U+2029, so its numbers drift."""
+    out = text.split("\n")
     if out and out[-1] == "":
         out.pop()
-    return [line.rstrip("\r") for line in out], None, bad
+    return [line.rstrip("\r") for line in out]
 
 
 def merge(ranges):
@@ -267,8 +322,9 @@ def build(root, brief, commands, span, globs, max_bytes, clock, batch=None):
     if not named:
         raise ValueError("the brief names no file (write each as path or path:line)")
     root = root.resolve()
+    listed_before = bool(batch) and batch.root == root
     tree = batch.tree_for(root) if batch else walk(root)
-    found = gather(root, tree, named, refresh=bool(batch))
+    found = gather(root, tree, named, refresh=listed_before)
     if not found.wanted:
         why = "; ".join(f"`{w}`: {r}" for w, r in {**found.missing, **found.skipped}.items())
         raise ValueError(f"none of the files the brief names could be read under the root ({why})")
@@ -277,18 +333,27 @@ def build(root, brief, commands, span, globs, max_bytes, clock, batch=None):
     tests = [(rel, f"`{rel}` (test mentions)", [(f"`{rel}`", hits)])
              for rel, hits in test_mentions(root, tree, globs, found.wanted, batch)]
     when = clock().astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    dropped = []  # labels, in the order they were dropped
+    dropped, dropped_tests = [], 0  # labels, in the order they were dropped: tests, then excerpts
     while True:
-        text = render(brief.name, when, commands, excerpts, tests, found.missing, found.skipped, dropped, max_bytes)
-        if len(text.encode("utf-8")) <= max_bytes:
+        text = render(brief.name, when, commands, excerpts, tests, found.missing, found.skipped,
+                      short_list(dropped, dropped_tests), max_bytes)
+        size = len(text.encode("utf-8"))
+        if size <= max_bytes:
             break
         if not (tests or excerpts):
             raise ValueError(f"--max-bytes {max_bytes} is too small even for the packet's header and notes "
-                             f"({len(text.encode('utf-8'))} bytes).")
+                             f"({size} bytes).")
         if not tests and narrower:  # narrower windows on every named place before any of them is dropped
             excerpts = excerpts_for(found, span, narrower.pop(0))
             continue
-        dropped.append((tests or excerpts).pop()[1])  # the lowest priority goes first: tests, then the last excerpt
+        while len(tests) > 1 and size > max_bytes:  # at least this much is over, so drop it all before the next render
+            _, label, shown = tests.pop()
+            size -= sum(len(excerpt_block(head, hits).encode("utf-8")) + 1 for head, hits in shown)
+            dropped.append(label)
+            dropped_tests += 1
+        if size > max_bytes:  # the lowest priority goes first: tests, then the last excerpt
+            dropped_tests += bool(tests)
+            dropped.append((tests or excerpts).pop()[1])
     bad = (["the brief"] if bad_brief else []) + [rel for rel in found.wanted if found.loaded[rel][2]]
     warning = ("Bytes that are not valid UTF-8 were replaced in: " + ", ".join(bad)) if bad else ""
     if not excerpts:
@@ -296,6 +361,15 @@ def build(root, brief, commands, span, globs, max_bytes, clock, batch=None):
     named_bytes = sum((root / rel).stat().st_size for rel in found.wanted)
     return (text, list(dict.fromkeys(rel for rel, _, _ in excerpts)), [rel for rel, _, _ in tests],
             [d.replace("`", "") for d in dropped], warning, (named_bytes, len(found.wanted)))
+
+
+def short_list(dropped, tests):
+    """The dropped labels a packet lists. The first ``tests`` of them are test files: past a few they become a count,
+    so that notes on tests never push out the code the brief names. The row still lists every one."""
+    if tests <= MAX_DROPPED_TESTS:
+        return dropped
+    more = tests - MAX_DROPPED_TESTS
+    return [*dropped[:MAX_DROPPED_TESTS], f"{more} more test file{'' if more == 1 else 's'}", *dropped[tests:]]
 
 
 class Found:
@@ -316,12 +390,14 @@ def gather(root, tree, named, refresh=False):
         rel, reason = locate(root, path)
         fallback = reason == "not found"
         if fallback:
-            if refresh:
-                tree, refresh = walk(root), False
             name = re.split(r"[/\\]", path)[-1]
             hits = [p for p in tree if p.rpartition("/")[2] == name]
-            # Bare prose labels such as Step:2 are not missing source files.
-            if not hits and path == name and "." not in name and name not in BARE_NAMES:
+            # Bare prose labels such as Step:2 are not missing source files, and not worth a fresh listing.
+            label = path == name and "." not in name and name not in BARE_NAMES
+            if refresh and (hits or not label):
+                tree, refresh = walk(root), False
+                hits = [p for p in tree if p.rpartition("/")[2] == name]
+            if not hits and label:
                 continue
             if len(hits) != 1:
                 found.missing.setdefault(written, f"{len(hits)} files have that name: "
@@ -444,6 +520,26 @@ def is_packet(path, marker=MARKER):
     return first.rstrip(b"\r\n") == marker.encode("utf-8")
 
 
+def write_packet(out, data):
+    """Put the complete packet in place in one step, so an interrupted write leaves the old one."""
+    out = Path(os.path.realpath(out))  # a link keeps pointing at its target
+    tmp = out.with_name(f".prefetch-{os.getpid()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        if out.exists():
+            open(out, "r+b").close()  # a read-only packet is still refused
+            if not on_windows():
+                tmp.chmod(out.stat().st_mode)
+        os.replace(tmp, out)
+    except PermissionError:  # the folder takes no new file, or on Windows a reader holds the old packet open
+        out.write_bytes(data)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def make_packet(index, item, clock, batch=None):
     """Build and write one packet; every failure becomes a row with ok false and a plain error."""
     brief = Path(item["brief"])
@@ -453,10 +549,12 @@ def make_packet(index, item, clock, batch=None):
     try:
         if out.exists() and not (out.is_file() and is_packet(out)):
             raise ValueError(f"refusing to replace {out}: it is not a packet this script wrote")
+        if out.exists() and brief.exists() and out.samefile(brief):
+            raise ValueError(f"refusing to replace {out}: it is the brief itself; give another --out")
         text, files, tests, dropped, warning, named = build(Path(item["root"]), brief, item["commands"], item["span"],
                                                      item["tests"], item["max_bytes"], clock, batch)
         data = text.encode("utf-8")
-        out.write_bytes(data)
+        write_packet(out, data)
     except (OSError, ValueError) as exc:
         row["error"] = str(exc)
         return row
@@ -483,7 +581,7 @@ def read_list_file(path):
 def list_items(text, defaults):
     """One JSON object a line; the command-line options fill in what a line leaves out."""
     items = []
-    for number, line in enumerate(text.splitlines(), 1):
+    for number, line in enumerate(text_lines(text), 1):
         if not line.strip():
             continue
         try:

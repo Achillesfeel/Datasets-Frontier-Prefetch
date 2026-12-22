@@ -91,7 +91,8 @@ class FixTests(unittest.TestCase):
         code, out, _ = cli(batch, ["user"], lambda cmd, **k: cp(cmd, 0, b""))
         r = rows(out)[0]
         self.assertEqual((r["ok"], r["data"]), (True, None))
-        code2, out2, _ = cli(batch, ["--jq", ".x", "user"], lambda cmd, **k: cp(cmd, 0, b"<!DOCTYPE html><html><body>proxy</body></html>"))
+        # Without --jq: gh applies --jq to JSON only, so a proxy page can never come back as filtered output.
+        code2, out2, _ = cli(batch, ["user"], lambda cmd, **k: cp(cmd, 0, b"<!DOCTYPE html><html><body>proxy</body></html>"))
         self.assertEqual((code2, rows(out2)[0]["ok"]), (1, False))
         code3, out3, _ = cli(batch, ["user"], lambda cmd, **k: cp(cmd, 0, b"  <html>x</html>"))
         self.assertEqual((code3, rows(out3)[0]["ok"]), (1, False))
@@ -129,6 +130,41 @@ class FixTests(unittest.TestCase):
         code, _, _ = cli(batch, ["--paginate", "repos/a/b/issues"], r)
         self.assertEqual(code, 0)
         self.assertIn("--paginate", seen[0])
+
+    def test_paginated_object_pages_are_a_list_whatever_the_page_count(self):
+        def data(body, *flags):
+            code, out, _ = cli(batch, [*flags, "repos/a/b/actions/runs"], lambda cmd, **k: cp(cmd, 0, body))
+            self.assertEqual(code, 0)
+            return rows(out)[0]["data"]
+        one, two = {"total_count": 2, "workflow_runs": [1]}, {"total_count": 2, "workflow_runs": [2]}
+        first, second = json.dumps(one).encode(), json.dumps(two).encode()
+        self.assertEqual(data(first + second, "--paginate"), [one, two])
+        self.assertEqual(data(first, "--paginate"), [one])
+        self.assertEqual(data(first), one)  # without --paginate the reply is unchanged
+        self.assertEqual(data(b"[1]", "--paginate"), [1])  # array pages still merge
+        self.assertEqual(data(b"[]", "--paginate"), [])
+
+    def test_default_deadline_ends_before_a_120_second_tool_timeout(self):
+        seen = []
+        def r(cmd, **k):
+            seen.append(k["timeout"])
+            return cp(cmd, 0, b"1")
+        with patch.object(batch, "CALL_TIMEOUT", 1000):
+            code, _, _ = cli(batch, ["user"], r)
+        self.assertEqual(code, 0)
+        self.assertLess(seen[0], 120)
+
+    def test_paginated_call_is_bound_by_the_deadline_not_the_per_call_cap(self):
+        def r(cmd, **k):  # a paginated read that needs 100 seconds
+            if k["timeout"] < 100:
+                raise subprocess.TimeoutExpired(cmd, k["timeout"])
+            return cp(cmd, 0, b"[1]\n[2]")
+        code, out, _ = cli(batch, ["--paginate", "--deadline", "200", "repos/a/b/issues"], r)
+        self.assertEqual((code, rows(out)[0]["data"]), (0, [1, 2]))
+        code, out, _ = cli(batch, ["--paginate", "--deadline", "50", "repos/a/b/issues"], r)
+        self.assertEqual((code, rows(out)[0]["exit"], rows(out)[0]["error"]), (1, 124, batch.DEADLINE_ERROR))
+        code, out, _ = cli(batch, ["--deadline", "200", "repos/a/b/issues"], r)
+        self.assertIn("90 seconds", rows(out)[0]["error"])
 
 
 class LaunchFixTests(unittest.TestCase):

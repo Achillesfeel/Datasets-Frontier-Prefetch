@@ -1,6 +1,7 @@
 """Read a batch of relative GitHub REST endpoints through the existing gh login."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout, as_completed
+from email.utils import parsedate_to_datetime
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from urllib.parse import unquote, urlsplit
 
@@ -16,10 +18,17 @@ from packet import read_list_file  # noqa: E402  (the one list-file decoder)
 
 REFUSED = "Supply a relative REST endpoint on the current GitHub host."
 RATE_LIMITED = re.compile(r"HTTP 429|rate limit", re.IGNORECASE)
+SECONDARY_LIMIT = re.compile(r"secondary rate limit", re.IGNORECASE)
 RETRY_AFTER = re.compile(r"retry[- ]after\W{0,3}(\d+)", re.IGNORECASE)
+PLACEHOLDER = re.compile(r"[{}]|:(owner|repo|branch)\b", re.ASCII)  # gh fills {owner} and the older :owner
 DEADLINE_ERROR = "not finished before --deadline"
 CALL_TIMEOUT = 90
+DEFAULT_DEADLINE = 110  # ends before a caller's 120-second tool timeout kills the batch with nothing printed
+MAX_DEADLINE = 2000000  # about 23 days, in place of "inf": the longest wait every platform's timers accept
 MAX_RETRY_WAIT = 60
+SECONDARY_WAIT = 60  # GitHub asks for at least a minute after a secondary limit that states no Retry-After
+LOOKUP_TIMEOUT = 10
+MAX_FAILED_LOOKUPS = 3  # lookups that fail, or that do not show the limit as spent
 
 
 def endpoint(value):
@@ -40,11 +49,14 @@ def endpoint(value):
     if (parsed.scheme or parsed.netloc or not re.match(r"[a-zA-Z0-9]", path) or "\\" in path
             or ".." in path.split("/") or path.rstrip("/").lower() == "graphql"):
         raise ValueError(REFUSED)
+    if PLACEHOLDER.search(value) or "{" in path or "}" in path:
+        raise ValueError("Write the full OWNER/REPO: gh would fill {owner}, {repo} or :owner, :repo, :branch from the "
+                         "current folder. Write a literal colon there as %3A.")
     return value
 
 
 def parse_pages(raw):
-    """gh api --paginate prints one JSON document per page; join list pages into one list."""
+    """gh api --paginate prints one JSON document per page: merge list pages, keep any other pages as a list."""
     decoder = json.JSONDecoder()
     docs, pos = [], 0
     while True:
@@ -56,8 +68,6 @@ def parse_pages(raw):
         docs.append(doc)
     if not docs:
         return None
-    if len(docs) == 1:
-        return docs[0]
     if all(isinstance(d, list) for d in docs):
         return [item for d in docs for item in d]
     return docs
@@ -76,7 +86,74 @@ def failure(run):
     return code, error or f"GitHub CLI exited with {code}."
 
 
-def read_one(gh, path, jq, first_line=False, max_bytes=0, paginate=False, deadline_at=None):
+def limit_name(path):
+    """The rate_limit resource that a REST path counts against."""
+    parts = path.partition("?")[0].lower().split("/")
+    if parts[0] == "rate_limit":
+        return "none"  # free, so a spent limit does not stop it
+    if parts[0] != "search":
+        return "core"
+    return "code_search" if parts[1:2] == ["code"] else "search"
+
+
+class Limits:
+    """What the batch knows about spent rate limits, shared by its workers so that one lookup serves every row."""
+
+    def __init__(self):
+        self.lock = threading.Lock()  # one lookup at a time
+        # Held during a lookup for that limit, so its rows wait for the answer and rows on other limits do not.
+        self.locks = {name: threading.Lock() for name in ("none", "core", "search", "code_search")}
+        self.holds = {}  # limit name -> (monotonic time it ends, sentence for the row's error)
+        self.looked_at = float("-inf")
+        self.failed_lookups = 0
+        self.empty_lookups = {}  # limit name -> lookups that did not show it as spent
+
+    def hold(self, name):
+        """(seconds left, is it the secondary limit, sentence) for the longest hold on this limit, or None."""
+        now = time.monotonic()
+        with self.locks[name]:
+            found = [(round(self.holds[key][0] - now, 3), key == "secondary", self.holds[key][1])
+                     for key in (name, "secondary") if key in self.holds]
+        return max((item for item in found if item[0] > 0), default=None)
+
+    def learn(self, gh, name, error, deadline_at):
+        """Record a hold after a rate-limited reply. No hold is recorded when gh cannot show the limit as spent."""
+        failed_at = time.monotonic()
+        with self.locks[name], self.lock:
+            if SECONDARY_LIMIT.search(error):  # rate_limit does not report this one, and asking counts against it
+                self.holds["secondary"] = (failed_at + SECONDARY_WAIT, "GitHub gives no reset time for a secondary "
+                                           f"rate limit. Wait at least {SECONDARY_WAIT} seconds before you try again.")
+                return
+            if self.holds.get(name, (0,))[0] > failed_at or self.looked_at >= failed_at:
+                return  # another worker has just asked
+            if self.failed_lookups + self.empty_lookups.get(name, 0) >= MAX_FAILED_LOOKUPS:
+                return
+            timeout = LOOKUP_TIMEOUT if deadline_at is None else min(LOOKUP_TIMEOUT, deadline_at - failed_at)
+            try:
+                self.look_up(gh, max(timeout, 0.1))
+                if self.holds.get(name, (0,))[0] <= failed_at:
+                    self.empty_lookups[name] = self.empty_lookups.get(name, 0) + 1
+            except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError,
+                    OverflowError):
+                self.failed_lookups += 1
+            self.looked_at = time.monotonic()
+
+    def look_up(self, gh, timeout):
+        """Read rate_limit, which is free. --include adds GitHub's Date, so a wrong local clock does not matter."""
+        run = subprocess.run([gh, "api", "--method", "GET", "--include", "--", "rate_limit"],
+                             stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=True)
+        text = run.stdout.decode("utf-8", errors="replace")
+        date = re.search(r"^date:[ \t]*([^\r\n]+)", text, re.IGNORECASE | re.MULTILINE)
+        now = parsedate_to_datetime(date.group(1)).timestamp() if date else time.time()
+        for name, limit in json.loads(re.split(r"\r?\n\r?\n", text, maxsplit=1)[-1])["resources"].items():
+            if limit["remaining"] == 0:
+                reset = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(limit["reset"]))
+                ends = time.monotonic() + max(limit["reset"] - now, 0) + 1  # both times are whole seconds
+                self.holds[name] = (ends, f"GitHub's {name} rate limit is spent and resets at {reset}. "
+                                    "Try again after that.")
+
+
+def read_one(gh, path, jq, first_line=False, max_bytes=0, paginate=False, deadline_at=None, limits=None):
     command = [gh, "api", "--method", "GET"]
     if paginate:
         command.append("--paginate")
@@ -85,31 +162,58 @@ def read_one(gh, path, jq, first_line=False, max_bytes=0, paginate=False, deadli
     command.extend(("--", path))
     row = {"path": path, "ok": False, "exit": 1, "data": None}
     waited = 0
+    limits = Limits() if limits is None else limits
+    name = limit_name(path)
+    refused = None  # gh's own exit code and error from the last rate-limited reply
+    # One paginated call fetches every page in turn, so only --deadline bounds it, not the per-call cap.
+    cap = None if paginate and deadline_at is not None else CALL_TIMEOUT
     for attempt in range(4):
-        limit = CALL_TIMEOUT
+        hold = limits.hold(name)
+        if hold:
+            delay, secondary, why = hold
+            room = float("inf") if deadline_at is None else deadline_at - time.monotonic()
+            if secondary or deadline_at is None:
+                room = min(room, MAX_RETRY_WAIT - waited)
+            if delay > room:
+                code, error = refused or (1, "Not requested.")
+                row.update(exit=code, error=f"{error} {why}")
+                return row
+            if secondary:
+                waited += delay
+            time.sleep(delay)
+        limit = cap
         if deadline_at is not None:
             remaining = deadline_at - time.monotonic()
             if remaining <= 0:
                 row.update(exit=124, error=DEADLINE_ERROR)
                 return row
-            limit = min(CALL_TIMEOUT, remaining)
+            limit = remaining if cap is None else min(cap, remaining)
         try:
             run = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=limit)
         except subprocess.TimeoutExpired:
-            row.update(exit=124, error=DEADLINE_ERROR if limit < CALL_TIMEOUT
+            row.update(exit=124, error=DEADLINE_ERROR if cap is None or limit < cap
                        else f"GitHub CLI timed out after {CALL_TIMEOUT} seconds.")
             return row
-        except OSError as exc:
+        except (OSError, ValueError) as exc:  # ValueError: a filter with a NUL cannot be an argument
             row["error"] = str(exc)
             return row
         if run.returncode:
             code, error = failure(run)
-            if attempt < 3 and run.returncode > 0 and RATE_LIMITED.search(error):
-                found = RETRY_AFTER.search(error)
+            limited = run.returncode > 0 and RATE_LIMITED.search(error)
+            found = RETRY_AFTER.search(error)
+            if limited:
+                refused = code, error
+            if limited and not found:
+                limits.learn(gh, name, error, deadline_at)
+                hold = limits.hold(name)
+                if hold and attempt < 3:
+                    continue  # the top of the loop waits for the reset, or stops when it is too far away
+                if hold:
+                    error = f"{error} {hold[2]}"
+            if attempt < 3 and limited:
                 delay = min(int(found.group(1)) if found else 2 ** (attempt + 1), MAX_RETRY_WAIT - waited)
-                if deadline_at is not None:
-                    delay = min(delay, deadline_at - time.monotonic())
-                if delay > 0:
+                # A wait that reaches the deadline leaves no time to retry, so gh's own error is returned now.
+                if delay > 0 and (deadline_at is None or delay < deadline_at - time.monotonic()):
                     waited += delay
                     time.sleep(delay)
                     continue
@@ -124,7 +228,8 @@ def read_one(gh, path, jq, first_line=False, max_bytes=0, paginate=False, deadli
         except UnicodeDecodeError:
             raw = run.stdout.decode("utf-8", errors="replace")
             row["warning"] = "GitHub CLI output contained invalid UTF-8; bytes were replaced."
-        if raw.lstrip()[:15].lower().startswith(("<!doctype", "<html")):
+        # gh applies --jq to JSON only, so filtered output is a field's text, whatever it starts with.
+        if not jq and raw.lstrip()[:15].lower().startswith(("<!doctype", "<html")):
             row.update(error="GitHub CLI returned an HTML page instead of an API response.")
             return row
         try:
@@ -183,11 +288,14 @@ def main(argv=None):
     parser.add_argument("--jobs", type=int, choices=range(1, 17), default=8, metavar="1..16")
     parser.add_argument("--jq", help="Project each response using gh's jq filter.")
     parser.add_argument("--first-line", action="store_true", help="Keep the first line of each --jq text result.")
-    parser.add_argument("--paginate", action="store_true", help="Fetch every page of list endpoints (gh api --paginate).")
+    parser.add_argument("--paginate", action="store_true",
+                        help="Fetch every page of list endpoints (gh api --paginate). Without --jq, array pages are "
+                             "merged and object pages come back as a list of pages, even for one page.")
     parser.add_argument("--max-bytes", type=int, default=1000000,
                         help="Fail a response larger than this many bytes (default 1000000; 0 means no cap).")
-    parser.add_argument("--deadline", type=float, default=300, metavar="SECONDS",
-                        help="Overall time limit (default 300); unfinished requests become exit 124 rows.")
+    parser.add_argument("--deadline", type=float, default=DEFAULT_DEADLINE, metavar="SECONDS",
+                        help=f"Overall time limit (default {DEFAULT_DEADLINE}, under a 120-second shell tool "
+                             "timeout); unfinished requests become exit 124 rows.")
     parser.add_argument("--jsonl", action="store_true",
                         help="Print each row as a JSON line (with 'index') as soon as it finishes.")
     args = parser.parse_intermixed_args(argv)
@@ -214,8 +322,9 @@ def main(argv=None):
     gh = find_gh()
     if not gh:
         parser.error("GitHub CLI (gh) is unavailable in this task.")
-    deadline_at = time.monotonic() + args.deadline
+    deadline_at = time.monotonic() + min(args.deadline, MAX_DEADLINE)
     rows = [None] * len(paths)
+    limits = Limits()
 
     def emit(i, row):
         rows[i] = row
@@ -225,13 +334,18 @@ def main(argv=None):
     pool = ThreadPoolExecutor(max_workers=min(args.jobs, len(paths)))
     try:
         futures = [pool.submit(read_one, gh, path, jq, args.first_line, args.max_bytes,
-                               args.paginate, deadline_at) for path, jq in entries]
+                               args.paginate, deadline_at, limits) for path, jq in entries]
         index = {future: i for i, future in enumerate(futures)}
-        try:
-            for future in as_completed(futures, timeout=max(0, deadline_at - time.monotonic())):
-                emit(index[future], future.result())
-        except FuturesTimeout:
-            pass
+        pending = set(futures)
+        while pending:
+            left = max(0, deadline_at - time.monotonic())
+            try:  # one second at a time, because Windows holds back Ctrl-C until a wait ends
+                for future in as_completed(pending, timeout=min(left, 1)):
+                    pending.discard(future)
+                    emit(index[future], future.result())
+            except FuturesTimeout:
+                if left <= 1:
+                    break
         for i, row in enumerate(list(rows)):
             if row is None:
                 emit(i, {"path": paths[i], "ok": False, "exit": 124, "data": None, "error": DEADLINE_ERROR})
@@ -243,4 +357,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:  # a normal exit would wait for the workers, which may sleep for a minute and then call gh
+        print("Interrupted.", file=sys.stderr, flush=True)
+        os._exit(130)

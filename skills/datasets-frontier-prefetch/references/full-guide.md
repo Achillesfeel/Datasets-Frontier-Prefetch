@@ -71,15 +71,17 @@ See [live directory](live-directory.md) for the lower-level `count.py`, `index.p
 
 Check the source root, reports, briefs and file lists before use. Keep outputs and indexes in a separate private directory.
 
-The [exclusions](packets.md#secrets) cover names such as `.env`, `*.pem`, `*.key`, `credentials*` and `token.json`, plus folders such as `credentials`, `.ssh`, `.aws` and `.gnupg` below the root. They do not redact the contents of reports, explicit inputs or ordinary source files. Inspect each packet before sharing it.
+The [exclusions](packets.md#secrets) cover names such as `.env`, `*.pem`, `*.key`, `credentials*` and `token.json`, plus folders such as `credentials`, `.ssh`, `.aws`, `.gnupg` and `.kube` below the root. They do not redact the contents of reports, explicit inputs or ordinary source files. Inspect each packet before sharing it.
 
 ## GitHub reads
 
 ```bash
-python -I -B "scripts/prefetch.py" --jq .commit.message --first-line "repos/OWNER/REPO/commits/REF1" "repos/OWNER/REPO/commits/REF2"
+python -I -B "scripts/prefetch.py" --jq .state "repos/OWNER/REPO/pulls/NUMBER1" "repos/OWNER/REPO/pulls/NUMBER2"
 ```
 
-It runs `gh api` GET requests in parallel through the existing `gh` login, retries rate limits, pages with `--paginate`, caps response size, stops at a deadline, and returns results in input order by default. With `--jsonl`, rows arrive as they finish. Each failed request has its own row.
+For commit metadata already in a clone, use [local Git](local-git.md) instead.
 
-- Check the login first with `gh auth status`. If gh is missing or not logged in, stop and tell the user.
+It runs `gh api` GET requests in parallel through the existing `gh` login, waits for a spent rate limit only when the reset fits the deadline, pages with `--paginate`, caps response size, stops at a deadline, and returns results in input order by default. With `--jsonl`, rows arrive as they finish. Each failed request has its own row.
+
+- Run the batch directly. See [GitHub reads](github-reads.md#read-a-batch) for what to do when `gh` is missing or logged out.
 - Write the full `owner/repo` in every endpoint, and check each row before depending on it.

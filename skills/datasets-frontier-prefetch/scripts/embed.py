@@ -3,7 +3,8 @@
 Two things make it quicker than the first version, which padded every chunk to 512 tokens:
   - Buckets. A chunk is padded only to the next of 64, 128, 256 or 512 tokens, so short chunks cost less.
   - A token budget per batch. A batch of short chunks holds more of them, so the card's memory is used evenly.
-Each (length, batch) shape is fixed, so the runtime compiles it once.
+On a card each (length, batch) shape is fixed, so the runtime compiles it once. The processor compiles nothing, so there
+a batch holds only its real rows.
 
 It needs numpy, onnxruntime and tokenizers, and an embedding model folder: see references/meaning-packets.md.
 """
@@ -36,6 +37,7 @@ class Gpu:
         prov = (["CPUExecutionProvider"] if self.device == "cpu" else ["CUDAExecutionProvider", "CPUExecutionProvider"] if self.device == "cuda"
                 else [("DmlExecutionProvider", {"device_id": int(self.device.split(":")[1])}), "CPUExecutionProvider"])
         self.sess = ort.InferenceSession(str(onnx), so, providers=prov)
+        self.fixed = self.sess.get_providers()[0] != "CPUExecutionProvider"
         self.inputs = [i.name for i in self.sess.get_inputs()]
         self.pool, self.max_tokens, self.budget = pool, max_tokens, token_budget
         self.buckets = [b for b in BUCKETS if b < max_tokens] + [max_tokens]
@@ -48,8 +50,9 @@ class Gpu:
         for i in range(0, len(ids), batch):
             part = ids[i:i + batch]
             real = len(part)
-            arr = np.full((batch, length), self.pad, dtype=np.int64)
-            mask = np.zeros((batch, length), dtype=np.int64)
+            rows = batch if self.fixed else real
+            arr = np.full((rows, length), self.pad, dtype=np.int64)
+            mask = np.zeros((rows, length), dtype=np.int64)
             for r, row in enumerate(part):
                 arr[r, :len(row)] = row
                 mask[r, :len(row)] = 1
@@ -89,10 +92,11 @@ class Gpu:
 
 
 def card_memory():
+    """(used, total) MB of the first NVIDIA card, or (None, None)."""
     try:
         r = subprocess.run(["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
                            capture_output=True, text=True, timeout=5)
-        used, total = (int(x) for x in r.stdout.strip().split(","))
+        used, total = (int(x) for x in r.stdout.strip().partition("\n")[0].split(","))
         return used, total
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return None, None
