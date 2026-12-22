@@ -1,0 +1,21 @@
+{
+  "name": "prefetch",
+  "displayName": "Frontier Prefetch",
+  "version": "1.9.0",
+  "description": "Build numbered packets from local files or plain questions, keep a project in RAM for repeat lookups and check quotes against current source. Gather evidence without launching readers.",
+  "author": {
+    "name": "Datasets Frontier"
+  },
+  "repository": "https://github.com/Achillesfeel/Frontier-Prefetch",
+  "homepage": "https://github.com/Achillesfeel/Frontier-Prefetch",
+  "license": "MIT",
+  "icon": ".claude-plugin/icon.png",
+  "keywords": [
+    "github",
+    "gh",
+    "batch",
+    "parallel",
+    "prefetch",
+    "git"
+  ]
+}

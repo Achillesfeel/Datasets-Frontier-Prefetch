@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+"""Build a folder packet: one text file that lets an agent with no tools read a whole folder.
+
+For each folder it writes `<out-dir>/<folder name>.md`: the size of the folder, a tree two levels deep with
+file counts and megabytes, the file types, and then the start of its text files, notes and results first and
+shallow before deep, until the size limit is reached. The packet says how many files it showed and how many
+it cut, so the reader can say what it did not see.
+
+It reads only inside the folder, never follows a link or junction, never opens a file that looks like a secret
+(the same name rules as packet.py), and skips package and cache folders. Same folder, same packet.
+
+Usage: folder_packet.py --out-dir packets FOLDER [FOLDER ...] [--max-bytes 300000] [--head 2500] [--jsonl]
+Prints one JSON row per folder, in input order, with counts for shown, clipped_files, binary_skipped,
+unreadable_skipped, size_skipped and secrets_skipped. Exit 0 for success, 1 for a failed row, 2 for bad input.
+"""
+import argparse
+import codecs
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import packet  # noqa: E402
+
+MARKER = "# Folder packet (built by prefetch folder_packet.py)"
+DEFAULT_MAX_BYTES = 300_000   # about 120,000 tokens: fits a 200,000-token model with room for the answer
+DEFAULT_HEAD = 2_500          # bytes shown from the start of each file
+MAX_TREE_ROWS = 400
+FIRST = (".md", ".markdown", ".txt", ".rst", ".tsv", ".csv")   # notes and results: shown before code
+LOGS = (".log", ".out", ".err")                                  # run output: shown last, so it is cut first
+TEXT = frozenset("." + e for e in packet.KNOWN_EXT - {"pem", "key", "pfx", "token", "env", "lock", "ipynb"}) | set(LOGS)
+
+
+def scan(root):
+    """Walk the folder once. Returns (text files as (relative posix path, size), per-part file counts,
+    per-part bytes, file types, how many secret-looking files and folders were skipped)."""
+    texts, count, size, kinds, secrets = [], Counter(), Counter(), Counter(), 0
+    for here, dirs, files in os.walk(root):
+        secrets += sum(1 for d in dirs if d.lower() in packet.SECRET_FOLDERS)
+        dirs[:] = sorted(d for d in dirs if d.lower() not in packet.SECRET_FOLDERS and d not in packet.SKIP_FOLDERS
+                         and not os.path.islink(os.path.join(here, d)) and not is_junction(os.path.join(here, d)))
+        rel = Path(here).relative_to(root).parts
+        part = "/".join(rel[:2]) or "."
+        for name in sorted(files):
+            full = os.path.join(here, name)
+            if os.path.islink(full):
+                continue
+            try:
+                n = os.path.getsize(full)
+            except OSError:
+                continue
+            count[part] += 1
+            size[part] += n
+            kinds[os.path.splitext(name)[1].lower() or "(none)"] += 1
+            if packet.looks_secret(name):
+                secrets += 1
+            elif os.path.splitext(name)[1].lower() in TEXT and 0 < n:
+                texts.append(("/".join(rel + (name,)), n))
+    return texts, count, size, kinds, secrets
+
+
+def is_junction(path):
+    check = getattr(os.path, "isjunction", None)   # Python 3.12 and later
+    if check or os.name != "nt":
+        return bool(check and check(path))
+    try:
+        return bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    except OSError:
+        return True  # Skip a directory whose link status could not be checked.
+
+
+def order(texts):
+    """Notes and results, then code, then run output; shallow before deep, then by name. So the limit cuts
+    bulk, not findings."""
+    def rank(name):
+        return 0 if name.endswith(FIRST) else 2 if name.endswith(LOGS) else 1
+    return sorted(texts, key=lambda t: (rank(t[0].lower()), t[0].count("/"), t[0].lower()))
+
+
+def head_of(path, head, *, details=False):
+    """The start of a file as text, or None for binary. Optionally report clipping and consumed bytes."""
+    with open(path, "rb") as f:
+        data = f.read(head + 1)
+    at_end = len(data) <= head
+    data = data[:head]
+    utf16 = data.startswith((b"\xff\xfe", b"\xfe\xff"))
+    if b"\x00" in data and not utf16:
+        return None
+    # An incremental decoder buffers only an incomplete final character at a cut.
+    decoder = codecs.getincrementaldecoder("utf-16" if utf16 else "utf-8-sig")(errors="replace")
+    lines = decoder.decode(data, final=at_end).splitlines()
+    body = "\n".join(packet.clip(line) for line in lines)
+    if not details:
+        return body
+    return body, any(len(line) > packet.MAX_LINE_CHARS for line in lines), len(data) - len(decoder.getstate()[0])
+
+
+def footer(total, shown, binary, unreadable, size):
+    if not (binary or unreadable or size):
+        return f"\n(Shown: all {shown:,} text files.)\n"
+    split = []
+    if binary:
+        split.append(f"{binary:,} binary")
+    if unreadable:
+        split.append(f"{unreadable:,} unreadable")
+    detail = f" ({', '.join(split)})" if split else ""
+    omitted = []
+    if binary or unreadable:
+        omitted.append(f"{binary + unreadable:,} binary or unreadable{detail}")
+    if size:
+        omitted.append(f"{size:,} left by the size limit")
+    return f"\n(Shown: the start of {shown:,} of {total:,} text files. Skipped: {', '.join(omitted)}.)\n"
+
+
+def tree_rows(parts, count, size, budget):
+    rows = []
+    for p in parts[:MAX_TREE_ROWS]:
+        row = f"- {p}: {count[p]:,} files, {size[p] / 1e6:,.1f} MB\n"
+        cost = len(row.encode("utf-8"))
+        if cost > budget:
+            break
+        rows.append(row)
+        budget -= cost
+    if len(rows) < len(parts):
+        rows.append(f"- (and {len(parts) - len(rows):,} more parts, not listed)\n")
+    return "".join(rows)
+
+
+def build(root, max_bytes, head):
+    root = Path(root)
+    texts, count, size, kinds, secrets = scan(root)
+    total, mb = sum(count.values()), sum(size.values()) / 1e6
+    parts = sorted(count)
+    lines = [MARKER, f"Folder: {root.as_posix()}",
+             f"{total:,} files, {mb:,.1f} MB. Package and cache folders are left out of the count. "
+             f"Not opened because the name looks like a secret: {secrets}.",
+             f"A script built this packet. A file over {head:,} bytes is shown from its start only; each heading says which.", "",
+             "## Tree (two levels): files, MB"]
+    intro = "\n".join(lines) + "\n"
+    types = ", ".join(f"{k} {n:,}" for k, n in kinds.most_common(15)) or "(no files)"
+    if len(types.encode("utf-8")) > max_bytes // 4:
+        types = "(types omitted for size)"
+    contents = f"\n## File types\n{types}\n\n## Contents\n"
+    # Reserve the longest possible summary and tree omission note before adding any variable rows.
+    candidates = len(texts)
+    reserve = len(footer(candidates, candidates, candidates, candidates, candidates).encode("utf-8"))
+    room = max_bytes - reserve - len((intro + contents).encode("utf-8"))
+    omission = len(f"- (and {len(parts):,} more parts, not listed)\n") if parts else 0
+    if room < omission:
+        raise ValueError("folder header and summary exceed --max-bytes")
+    tree = tree_rows(parts, count, size, (room - omission) // (2 if texts else 1))
+    room -= len(tree.encode("utf-8"))
+    blocks = []
+    binary = unreadable = clipped_files = 0
+    for rel, n in order(texts):
+        try:
+            result = head_of(root / rel, head, details=True)
+        except OSError:
+            unreadable += 1
+            continue
+        if result is None:
+            binary += 1
+            continue
+        body, clipped, consumed = result
+        how = "whole" if n <= head else f"first {consumed:,} shown"
+        if clipped:
+            prefix = "" if n <= head else f"first {consumed:,} shown, "
+            how = prefix + f"long lines clipped at {packet.MAX_LINE_CHARS} characters"
+        block = f"### {rel} ({n:,} bytes, {how})\n{body}\n\n"
+        cost = len(block.encode("utf-8"))
+        if cost > room:
+            break
+        blocks.append(block)
+        room -= cost
+        clipped_files += int(clipped)
+    shown = len(blocks)
+    size_skipped = candidates - shown - binary - unreadable
+    text = intro + tree + contents + "".join(blocks) + footer(candidates, shown, binary, unreadable, size_skipped)
+    facts = {"files": total, "megabytes": round(mb, 1), "text_files": candidates, "shown": shown,
+             "secrets_skipped": secrets, "clipped_files": clipped_files, "binary_skipped": binary,
+             "unreadable_skipped": unreadable, "size_skipped": size_skipped}
+    note = packet.size_note(sum(n for _, n in texts), len(texts))   # the folder's text, not the capped packet
+    return text, facts | ({"note": note} if note else {})
+
+
+def make(index, folder, out, max_bytes, head):
+    row = {"index": index, "folder": str(folder), "out": str(out), "ok": False}
+    if not Path(folder).is_dir():
+        return row | {"error": "not a folder"}
+    if out.exists() and not packet.is_packet(out, MARKER):
+        return row | {"error": "the output file exists and is not a folder packet; not replaced"}
+    try:
+        text, facts = build(folder, max_bytes, head)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8", newline="\n")
+    except (OSError, ValueError) as exc:
+        return row | {"error": str(exc)}
+    note = facts.pop("note", None)
+    return row | facts | {"ok": True, "bytes": len(text.encode("utf-8"))} | ({"note": note} if note else {})
+
+
+def out_names(folders):
+    """One packet name per folder; folders that share a name get their parent's name in front."""
+    names = [Path(f).resolve().name or "root" for f in folders]
+    return [(n if names.count(n) == 1 else f"{Path(f).resolve().parent.name}-{n}") + ".md" for f, n in zip(folders, names)]
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Build a folder packet for an agent that has no tools.")
+    ap.add_argument("folders", nargs="+", help="The folders to pack, one packet each.")
+    ap.add_argument("--out-dir", required=True, help="Where the packets go: <out-dir>/<folder name>.md")
+    ap.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES, help=f"A packet's size limit (default {DEFAULT_MAX_BYTES:,}).")
+    ap.add_argument("--head", type=int, default=DEFAULT_HEAD, help=f"Bytes shown from the start of each file (default {DEFAULT_HEAD:,}).")
+    ap.add_argument("--jsonl", action="store_true", help="Print each row as a JSON line as soon as it finishes.")
+    a = ap.parse_args(argv)
+    if a.max_bytes < 2000 or a.head < 100:
+        ap.error("--max-bytes takes at least 2000 and --head at least 100")
+    rows = []
+    for i, (folder, name) in enumerate(zip(a.folders, out_names(a.folders))):
+        row = make(i, folder, Path(a.out_dir) / name, a.max_bytes, a.head)
+        rows.append(row)
+        if a.jsonl:
+            print(json.dumps(row), flush=True)
+    if not a.jsonl:
+        print(json.dumps(rows, indent=1))
+    return 0 if all(r["ok"] for r in rows) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

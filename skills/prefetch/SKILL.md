@@ -1,0 +1,52 @@
+---
+name: prefetch
+description: "Gather the files, code or GitHub data a job needs before work starts. Use to find the code behind a bug, pack known files, understand a folder, count a big tree, recheck a finding or prepare evidence for a checked patch. Skip it for one or two known reads, writing or step-by-step debugging. It prepares evidence and never starts agents."
+---
+
+# Prefetch
+
+Gather evidence first. A mention of this skill approves no launch, spending, sharing or edits.
+
+## Choose
+
+- Read one or two known places directly.
+- Pack whole known files with [`job_packet.py`](references/job-packets.md).
+- Pack places named in a brief with [`packet.py`](references/packets.md).
+- Find unnamed code with `meaning_packet.py --code-first`.
+- Group code questions with `questions.py pack`, then run `questions.py check` on the answers. See [grouped questions](references/meaning-packets.md#grouped-questions).
+- Survey a folder with `folder_packet.py`.
+- Count a big tree with `count.py`. A missing hash leaves copy status unverified.
+- Open a reusable RAM index with `lane.py open`. Add `--live-index LANE/index` to the meaning command for repeat searches. Check a live finding with `bridge.py confirm`. Finish a lane with `lane.py close`. See [live directory](references/live-directory.md).
+- Use [local Git](references/local-git.md) for commit subjects in a clone.
+- Batch three or more [GitHub reads](references/github-reads.md) with `prefetch.py`. Stop if `gh auth status` fails.
+
+## Run
+
+Run examples from this skill folder.
+
+```sh
+python -I -B "scripts/job_packet.py" --root project --files files.json --out job
+python -I -B "scripts/meaning_packet.py" --root project --reports-dir reports --out-dir packets --code-first --max-bytes 8000 --wide-bytes 24000
+```
+
+- List project-relative paths in `files.json`, for example `["src/main.py"]`. For a search use one Markdown file per question in `reports/`.
+- Put `job` in a new folder outside the project.
+- Use `--keywords-only` to skip local embeddings. Retry with the wide packet only when evidence is missing.
+
+## Produce a checked patch
+
+- Use `workflow.py` from Bare Agents. It calls `job_packet.py` automatically.
+- Run `plan` first. Execution needs explicit approval for data, model and spend.
+- Proposals go to a new folder. Applying one needs separate approval.
+- Use trusted checks only. Isolate any that run model-written code.
+
+## Check
+
+- Confirm each packet covers the task.
+- Remove private material. [Secret screening](references/packets.md) checks names, not contents.
+- Record launches, retries and receipt costs. Write "unknown" without a receipt.
+- Match quotes to live source, then test behaviour.
+- Read errors before retrying.
+- Ask only for missing facts that block the job.
+
+See the [full guide](references/full-guide.md) for setup and limits.

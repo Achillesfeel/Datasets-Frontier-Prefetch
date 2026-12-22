@@ -1,0 +1,76 @@
+# Prefetch operations
+
+Start with the [short guide](../SKILL.md). From this skill folder use `python -I -B scripts/NAME.py --help`. The examples below also work from another directory if you replace the skill path. Use local commands only on authorised data.
+
+- One or two known reads are usually quicker directly.
+- Use [whole files](job-packets.md) for a change to known text. A paired workflow creates this snapshot for you.
+- For a brief naming files or lines, use a code packet. For a broad overview, use a folder packet.
+- For questions with unknown locations, use [meaning packets](meaning-packets.md). Try keywords first. Use a [live directory](live-directory.md) to reuse an embedding index across batches.
+- For a small set of commits in a clone, use [local Git](local-git.md). Batch independent remote reads with the [GitHub helper](github-reads.md).
+- A packet is source material. Check the coverage, freshness, permission boundary and content before use. A size warning does not start workers or approve spending.
+
+## Meaning packet
+
+A one-off search can write two widths from a single ranking. Use one Markdown report per question.
+
+```sh
+python -I -B scripts/meaning_packet.py --root project --reports-dir reports --out-dir packets --code-first --max-bytes 8000 --wide-bytes 24000 --keywords-only
+```
+
+Drop `--keywords-only` for local model discovery, or replace it with `--live-index LANE/index` for an open holder. Keep reports and outputs outside the project. Read failed rows before continuing. Use [grouped questions](meaning-packets.md#grouped-questions) for several related lookups.
+
+## Code packet
+
+```bash
+python -I -B "scripts/packet.py" --root "<project>" --brief "<job>/BLOCK.md" --command "python -m unittest tests.test_x"
+```
+
+- `--root` is the folder the brief's paths belong to; nothing outside it is read.
+- `--command` is a test or run command for the agent, copied verbatim. Repeat it for more.
+- The packet is written as `PREFETCH.md` beside the brief. For many briefs at once, pass `--list-file`.
+
+It holds the commands, the numbered lines around each named line, and the test lines that mention each named file, under `--max-bytes` (default 24,000). Put this line in each agent's prompt:
+
+> Read `PREFETCH.md` first: it holds the code and tests your brief names, with line numbers. Open a file only for what the packet lacks.
+
+## Folder packet
+
+```bash
+python -I -B "scripts/folder_packet.py" --out-dir packets "<folder 1>" "<folder 2>"
+```
+
+Each folder gives `packets/<folder name>.md`: its size, a tree two levels deep with counts and megabytes, the file types, then each text file, whole when short and its first 2,500 bytes when not. Notes and results come first, then code, then run output, so the size limit (default 300,000 bytes, about 120,000 tokens) cuts bulk. The last line says how many files were shown out of how many.
+
+When this chat will read the packet itself, not a cheap agent, pass `--max-bytes 60000`: what a chat reads, it carries on every later call.
+
+In the steps, ask the reader to say what it could not tell from what it was shown. A folder packet answers "what is this and what matters in it".
+
+## Ask a reader
+
+Use Bare Agents to plan a reader if the task needs judgement. For a single packet, pass `--packet` and `--prompt-file` to its `run_oneshot.py`. Use `--plan` first with the approved model and per-reader budget. Groups return arrays, so leave out `--contract`. Check their quotes with `questions.py check`. Never treat a matching quote as proof of the interpretation.
+
+## Keep a live project
+
+1. Run `lane.py open` with a separate lane directory and model. Check `held` and `lane.py status` before using RAM.
+2. Ask `meaning_packet.py` for both widths or query `bridge.py` for a known line.
+3. Run `lane.py changed` and `lane.py check` before using a finding.
+4. Close only the lane you own. Inspect its closing page. Keep the SSD data private.
+
+See [live directory](live-directory.md) for the lower-level `count.py`, `index.py`, `holder.py` and `bridge.py` commands.
+
+## Safety
+
+Every packet script reads only inside the folder it is given and never follows a link out of it. None opens a file whose name looks like a secret (`.env`, `*.pem`, `*.key`, `credentials*`, `token.json` and the rest of the list in the reference), nor anything inside a `credentials`, `.ssh`, `.aws` or `.gnupg` folder.
+
+The check goes by name. A packet copies whatever an ordinary file holds, so do not point one at a place where a key is written into a plain file.
+
+## GitHub reads
+
+```bash
+python -I -B "scripts/prefetch.py" --jq .commit.message --first-line "repos/OWNER/REPO/commits/REF1" "repos/OWNER/REPO/commits/REF2"
+```
+
+It runs `gh api` GET requests in parallel through the existing `gh` login, retries rate limits, pages, caps response size, stops at a deadline, and returns every result in input order with each failure on its own row.
+
+- Check the login first with `gh auth status`. If gh is missing or not logged in, stop and tell the user.
+- Write the full `owner/repo` in every endpoint, and check each row before depending on it.

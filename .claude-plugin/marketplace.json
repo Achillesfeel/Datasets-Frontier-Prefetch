@@ -1,0 +1,23 @@
+{
+  "name": "prefetch",
+  "owner": {
+    "name": "Datasets Frontier"
+  },
+  "description": "Prefetch prepares the evidence. Bare Agents runs authorised workers and checks proposed changes. Install either or both.",
+  "plugins": [
+    {
+      "name": "prefetch",
+      "source": "./",
+      "description": "Build numbered packets from local files or plain questions, keep a project in RAM for repeat lookups and check quotes against current source. Gather evidence without launching readers.",
+      "version": "1.9.0"
+    },
+    {
+      "name": "bare-agents",
+      "source": {
+        "source": "github",
+        "repo": "Achillesfeel/Frontier-Bare-Agents"
+      },
+      "description": "Plan Claude readers and isolated workers, compare proposals and check evidence with Prefetch. Choose quick, review, adversarial or contest for a checked patch."
+    }
+  ]
+}

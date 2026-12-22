@@ -1,0 +1,145 @@
+# Meaning packets
+
+Use meaning packets when a plain-language report names no file. The script ranks project code against each report and writes one numbered packet per report.
+
+- Run every command from the installed skill folder.
+- Use `python3` instead of `python` on Linux.
+- Replace uppercase names with your own paths, and quote paths that contain spaces.
+- Keep reports, packets and jobs outside the project.
+
+## Know what needs authority
+
+- **Free steps** are keyword packets, local meaning packets, `--probe`, `pack`, `check` and the paired launcher's `--plan`. They make no paid model calls.
+- **Ask first** before installing packages, downloading a model, starting a live holder or launching agents. Launching sends packet code to a model and uses allowance.
+- The scripts never download anything.
+
+## Start with one report
+
+Write one question in `REPORTS/one.md`, then run the smallest check.
+
+~~~bash
+python -I -B scripts/meaning_packet.py --keywords-only --root PROJECT --report REPORTS/one.md --out-dir PACKETS-trial --max-bytes 8000 --wide-bytes 24000
+~~~
+
+- Expect exit 0 and a row with `"ok": true` and `"method": "keywords"`.
+- Open the file named in `out` and confirm that it shows relevant code. A weak match can still return `ok`.
+- Find the larger packet in `PACKETS-trial/wide`.
+
+Broaden to a folder of reports once that packet looks right.
+
+~~~bash
+python -I -B scripts/meaning_packet.py --keywords-only --code-first --root PROJECT --reports-dir REPORTS --out-dir PACKETS --max-bytes 8000 --wide-bytes 24000
+~~~
+
+- Use `--code-first` for implementation questions only. It skips common tests, prose and configuration files.
+- Leave it off when you want docs, settings or tests.
+- Use a new output folder each time. A failed row can leave an older packet in place.
+
+## Handle a failed row
+
+Exit 1 means at least one report failed. The other packets still exist. Read `error` in each row with `"ok": false`.
+
+| Error | Action |
+|---|---|
+| Report is empty | Write the question |
+| No matching implementation keywords | Add a symbol name or drop `--code-first` |
+| No implementation files | Check `--root` or drop `--code-first` |
+| Report and code do not fit | Shorten the report or raise `--max-bytes` |
+| Exists and is not a meaning packet | Choose a new output folder |
+
+Retry only the failed report in a new folder.
+
+~~~bash
+python -I -B scripts/meaning_packet.py --keywords-only --root PROJECT --report REPORTS/failed.md --out-dir PACKETS-retry --max-bytes 8000 --wide-bytes 24000
+~~~
+
+Exit 2 means the script refused the input. Fix the message it prints before you run again.
+
+## Add meaning ranking
+
+Meaning ranking is optional. It needs Python packages and a local ONNX embedding model. Get approval, then install one runtime in a separate Python environment.
+
+- **Windows graphics card**
+
+  `python -m pip install numpy tokenizers onnxruntime-directml`
+- **NVIDIA card with CUDA ready**
+
+  `python -m pip install numpy tokenizers onnxruntime-gpu`
+- **Processor only**
+
+  `python -m pip install numpy tokenizers onnxruntime`
+
+The model folder needs `tokenizer.json` and either `model.onnx` or `onnx/model.onnx`. Use that environment's Python to probe it.
+
+~~~bash
+python -I -B scripts/meaning_packet.py --probe --model-dir MODEL
+~~~
+
+- Expect an empty `missing` list and a `fastest` device. Exit 0 alone does not prove that meaning ranking works.
+- The probe saves its timing in the model folder. Run it again after hardware or runtime changes.
+
+Test one report before a full batch.
+
+~~~bash
+python -I -B scripts/meaning_packet.py --root PROJECT --report REPORTS/one.md --out-dir PACKETS-meaning --model-dir MODEL --device auto --batch low --max-bytes 8000 --wide-bytes 24000
+~~~
+
+- Expect `"method": "keywords+meaning"`. Check `ran_on` for the device and `note` for any fallback.
+- Choose `--device auto`, `cpu`, `cuda` or `dml:N`. DirectML devices work only on Windows.
+- Repeat `--model-dir` to merge several models. Add `@mean` to a folder whose model needs mean pooling.
+- Missing parts cause a keyword fallback with a `note`, not a failed row.
+
+### Finding local models
+
+Use `--model-dir` for a specific model. Otherwise the script tries `PREFETCH_MODEL_DIR`, then model folders under `~/.cache/prefetch` and the search roots in `PREFETCH_MODEL_PLACES`. Separate search roots as you would for PATH. It can use BGE small and Jina code together. Check the probe’s `will_use` field. A held lane uses its own single model.
+
+## Choose one-off or live
+
+- **One-off** is the normal behaviour. Each run reads the project, embeds it if a model is ready, and stores no project index.
+- **Live** uses `--live-index LANE/index` to ask a running holder. The holder refreshes once per batch and uses its own model.
+
+~~~bash
+python -I -B scripts/meaning_packet.py --live-index LANE/index --root PROJECT --reports-dir REPORTS --out-dir PACKETS-live --code-first --max-bytes 8000 --wide-bytes 24000
+~~~
+
+- Leave out `--keywords-only`, `--model-dir`, `--device` and `--batch`.
+- The script exits 2 if the holder is not live, belongs to another root or is already refreshing. It never falls back to a one-off run.
+- Read [live directory](live-directory.md) before you start or repair a holder.
+
+## Grouped questions
+
+Fix failed rows first, because `pack` cannot see missing packets. Keep each job inside one project and permission boundary.
+
+~~~bash
+python -I -B scripts/questions.py pack PACKETS JOB --size 4
+~~~
+
+- Expect exit 0 and the right `questions` count. `JOB` must not already exist.
+- Give `JOB/steps.txt` and `JOB/in` to the one-shot launcher in the paired Bare Agents skill. Set its output to `JOB/out`.
+- Check its free `--plan` against the job’s authority and remaining budget. Do not add a contract flag.
+
+Check the answers against the current project root.
+
+~~~bash
+python -I -B scripts/questions.py check PACKETS JOB --root PROJECT > checked.json
+~~~
+
+- `quote_checked` means the quote matches the packet and the current file. You still judge the conclusion.
+- `needs_context` means the packet lacked the answer. Exit 0 can include these rows.
+- `invalid` causes exit 1. Causes include a failed launch, malformed reply, changed packet or false quote.
+- Exit 2 means the check could not run, often because launch results are missing.
+
+Prepare one second pass if any rows say `needs_context`.
+
+~~~bash
+python -I -B scripts/questions.py pack PACKETS/wide SECOND --retry checked.json
+~~~
+
+- Save `checked.json` as UTF-8 without a byte order mark. Older Windows PowerShell redirection uses UTF-16, which `--retry` refuses.
+- Check that existing authorisation and remaining spend cover `SECOND`.
+
+~~~bash
+python -I -B scripts/questions.py check PACKETS/wide SECOND --root PROJECT > checked-second.json
+~~~
+
+Stop after the second pass. `--retry` skips `invalid` rows, so recover those and any remaining questions directly. Search the project for a symbol from the report, open the source file and confirm the answer there.

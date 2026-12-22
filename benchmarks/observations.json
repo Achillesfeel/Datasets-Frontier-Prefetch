@@ -1,0 +1,63 @@
+{
+ "questions": 12,
+ "open_seconds": 5.525,
+ "keyword": {
+  "seconds": [
+   0.151,
+   0.147,
+   0.183
+  ],
+  "hits_8k": [
+   9,
+   9,
+   9
+  ],
+  "hits_24k": [
+   11,
+   11,
+   11
+  ],
+  "median_seconds": 0.151,
+  "device": "cpu"
+ },
+ "cold": {
+  "seconds": [
+   4.8,
+   4.978,
+   4.716
+  ],
+  "hits_8k": [
+   9,
+   9,
+   9
+  ],
+  "hits_24k": [
+   11,
+   11,
+   11
+  ],
+  "median_seconds": 4.8,
+  "device": "dml:1"
+ },
+ "held": {
+  "seconds": [
+   1.185,
+   1.215,
+   1.305
+  ],
+  "hits_8k": [
+   10,
+   10,
+   10
+  ],
+  "hits_24k": [
+   11,
+   11,
+   11
+  ],
+  "median_seconds": 1.215,
+  "device": "dml:1"
+ },
+ "reader_packets": 3,
+ "stopped": true
+}
