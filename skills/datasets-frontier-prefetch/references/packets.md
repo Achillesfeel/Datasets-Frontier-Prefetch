@@ -2,7 +2,7 @@
 
 Use this page to check a packet's rules, limits or omissions.
 
-- Use `packet.py` for code and tests that a brief names.
+- Use `packet.py` for excerpts of the code and tests that a brief names.
 - Use `folder_packet.py` for a capped overview of a folder.
 - Read [job packets](job-packets.md) when every listed file must arrive complete. Its copied files are not a sandbox.
 - Read [meaning packets](meaning-packets.md) for that separate format.
@@ -16,7 +16,7 @@ Use this page to check a packet's rules, limits or omissions.
 
 ## Smallest check
 
-Run commands from the installed skill folder. Use `python3` instead of `python` on Linux. Replace `WORK` with an existing folder outside the source tree.
+Run commands from the skill folder. In a clone it is `skills/datasets-frontier-prefetch`. Use `python3` instead of `python` on Linux. Replace `WORK` with an existing folder outside the source tree.
 
 Save this line as `WORK/brief.md`.
 

@@ -2,7 +2,7 @@
 
 Use meaning packets when a plain-language report names no file. The script ranks project code against each report and writes one numbered packet per report.
 
-- Run every command from the installed skill folder.
+- Run every command from the skill folder. In a clone it is `skills/datasets-frontier-prefetch`.
 - Use `python3` instead of `python` on Linux.
 - Replace uppercase names with your own paths, and quote paths that contain spaces.
 - Keep reports, packets and jobs outside the project.
@@ -95,8 +95,8 @@ Use `--model-dir` for a specific model. Otherwise the script tries `PREFETCH_MOD
 
 ## Choose one-off or live
 
-- **One-off** is the normal behaviour. Each run reads the project, embeds it if a model is ready, and stores no project index.
-- **Live** uses `--live-index LANE/index` to ask a running holder. The holder refreshes once per batch and uses its own model.
+- **One-off** is the normal behaviour. Each run reads the project, embeds it if a model is ready, and stores no project index. With `--keywords-only` it loads no model.
+- **Live** uses `--live-index LANE/index` to ask a running holder. The holder refreshes once per batch and uses its own model. The refresh compares size and modified time, so see the [limits](live-directory.md#limits) for an edit that keeps both.
 
 ~~~bash
 python -I -B scripts/meaning_packet.py --live-index LANE/index --root PROJECT --reports-dir REPORTS --out-dir PACKETS-live --code-first --max-bytes 8000 --wide-bytes 24000
@@ -115,7 +115,7 @@ python -I -B scripts/questions.py pack PACKETS JOB --size 4
 ~~~
 
 - Expect exit 0 and the right `questions` count. `JOB` must not already exist.
-- Give `JOB/steps.txt` and `JOB/in` to the one-shot launcher in the paired Bare Agents skill. Set its output to `JOB/out`.
+- Give `JOB/steps.txt` and `JOB/in` to the one-shot launcher in the paired [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents) skill. Set its output to `JOB/out`.
 - Check its free `--plan` against the job’s authority and remaining budget. Do not add a contract flag.
 
 Check the answers against the current project root.

@@ -9,10 +9,11 @@ Use [prefetch.py](../scripts/prefetch.py) to batch live, read-only GitHub REST r
 - Live reads need network permission and an existing `gh` login. They normally count towards that account's API limits.
 - Read private repositories only when the task covers them and the account already has access.
 - Get the user's approval before changing logins, tokens or permissions.
+- The helper runs `gh` only from an absolute `PATH` entry. It does not search the current folder unless its absolute path appears there.
 
 ## Check the login
 
-Run commands from the installed skill folder. On Linux, use `python3` instead of `python`.
+Run commands from the skill folder. In a clone it is `skills/datasets-frontier-prefetch`. On Linux, use `python3` instead of `python`.
 
 ```text
 gh auth status
@@ -43,7 +44,7 @@ python -I -B scripts/prefetch.py --jq .name --first-line licenses/mit licenses/a
 - `--first-line` needs a filter for every endpoint.
 - `--jobs` accepts 1 to 16 and defaults to 8.
 
-For long batches, create `reads.txt` in UTF-8 or UTF-16 with one endpoint per line. Add a real tab and a filter to override `--jq` for that line.
+For long batches, create `reads.txt` in UTF-8, or UTF-16 with a byte order mark, with one endpoint per line. Add a real tab and a filter to override `--jq` for that line.
 
 ```text
 python -I -B scripts/prefetch.py --jq .name --list-file reads.txt
