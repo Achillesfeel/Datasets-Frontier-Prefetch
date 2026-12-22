@@ -4,7 +4,7 @@ This small regression benchmark measures whether the expected line is in the evi
 
 ## Run locally
 
-From a checkout of Datasets-Frontier-Prefetch, prepare the original source once. The clone fetches a public repository. The benchmark itself needs no network.
+From the root of a Datasets-Frontier-Prefetch checkout, prepare the original source once. The clone goes beside the checkout as `../prefetch-input`. It fetches a public repository. The benchmark itself needs no network.
 
 ```sh
 git clone https://github.com/Achillesfeel/prefetch.git ../prefetch-input
@@ -12,13 +12,13 @@ git -C ../prefetch-input checkout --detach aa5040fb8cb668f6bb3499e2491892052063f
 python -I -B benchmarks/questions.py ../prefetch-input
 ```
 
-The standard-library run measures keywords and creates three packets of four questions each. It launches no readers. With a local BGE small model and its [runtime](../skills/datasets-frontier-prefetch/references/meaning-packets.md), add the two embedding modes.
+The standard-library run measures keywords and creates three packets of four questions each. It launches no readers. Expect exit 0 and JSON with `"questions": 12`, a `keyword` entry and `"reader_packets": 3`. The run works in a temporary folder and removes it at the end. With a local BGE small model and its [runtime](../skills/datasets-frontier-prefetch/references/meaning-packets.md), add the two embedding modes.
 
 ```sh
 python -I -B benchmarks/questions.py ../prefetch-input --model MODEL
 ```
 
-The optional mode opens a temporary local lane, refreshes it before each held batch and closes it afterwards. Try `--device dml:1` only if the probe identifies that device on your machine. The holder chooses its own device. Keep the machine and input stable for comparisons.
+The optional mode opens a temporary local lane, refreshes it before each held batch and closes it afterwards. Check that `stopped` is true in the output. Try `--device dml:1` only if the probe identifies that device on your machine. The holder chooses its own device. Keep the machine and input stable for comparisons.
 
 ## How to interpret the numbers
 

@@ -2,7 +2,7 @@
 
 Use a live directory when many questions or agents need the same tree. A holder keeps the text index in RAM and answers from it.
 
-- Run commands from the installed skill folder. On Linux, use `python3` instead of `python`.
+- Run commands from the skill folder. In a clone it is `skills/datasets-frontier-prefetch`. On Linux, use `python3` instead of `python`.
 - Replace `project`, `LANE`, `COUNT` and `MODEL` with your own paths. Quote paths that contain spaces.
 - Keep `LANE` and `COUNT` outside `project`. A lane inside the root gets a count but no held index.
 - See [meaning-packets.md](meaning-packets.md) for the optional packages and local model.
@@ -45,8 +45,10 @@ python -I -B scripts/lane.py status LANE
 ```
 
 - Do not rely on the exit code. `open` can exit 0 with `held` false.
-- `held` records the result at opening. `live` shows whether the holder answers now.
-- Continue only when both are true.
+- **Count-only.** `held` is false. The lane has the opening count, so `changed`, `close` and a disk `check` still work. Live packets and `bridge.py` calls need a holder. Read `why_not_held`.
+- **Held.** `held` is true. It records that the holder started at opening.
+- **Live.** `live` is true. The holder answers now.
+- Continue only when `held` and `live` are both true.
 
 Build the packets.
 
@@ -64,7 +66,8 @@ python -I -B scripts/bridge.py LANE/index confirm "src/app.py" 12 "def main"
 - Use a path relative to the root, with forward slashes.
 - Read the printed verdict. The bridge exits 0 for both `CONFIRMED` and `NOT CONFIRMED`.
 - A match can sit within three lines. Look for `on that exact line` when the line number matters.
-- `CONFIRMED` proves the words are there. It does not prove the finding is right.
+- `CONFIRMED` proves the words are in the text the holder read. It does not prove the finding is right.
+- The verdict ends with a note. `unchanged since it was indexed` means the file's size and modified time match the index. The holder then answers from the text it holds without reading the file again. See [Limits](#limits).
 
 ## Other live calls
 
@@ -125,6 +128,7 @@ python -I -B scripts/lane.py compare checked-a.tsv checked-b.tsv
 ```
 
 - `check` exits 5 when any finding is not confirmed.
+- Each `check` row records how it was checked, `holder` or `disk`. A `holder` verdict has the modified-time [limit](#limits).
 - `compare` exits 0 for agreement and 6 for a difference.
 - `compare` matches rows by path and line. All quotations at a location count, including repeated ones. Different wording, verdicts or exact-line flags produce a difference. The order of rows and the checker used do not matter.
 
@@ -145,15 +149,18 @@ python -I -B scripts/lane.py close LANE
 - **Exit 4 from `lane.py`.** The folder has no `LANE.json`.
 - **Exit 7 from `open`.** The count failed. Read `count.log`.
 - **Exit 7 from `close`.** The lane stays open. The owner must confirm the holder has ended before removing a stale notice.
+- **Exit 3 or 4 from `bridge.py`.** Exit 3 means no live holder answers. Exit 4 means the holder refused the request.
 - **Packages seem missing.** `-I` ignores user-site packages. Use a Python environment that contains the optional parts.
 
 ## Limits
 
-- **Modified times.** `changed` and refresh compare size and modified time. They miss a same-size edit that keeps its old time, and a touched file can appear changed.
+- **Modified times.** `changed`, refresh, `confirm`, `lines` and a `check` through the holder compare size and modified time. They miss a same-size edit that keeps its old time, and a touched file can appear changed.
+- **Stale text.** After such an edit the holder still holds the old text. `confirm` can print `CONFIRMED` for words the file no longer has. Read the file itself to verify. To re-index, close the lane and open a new lane folder. Reopening the same lane reuses the old record. A later save that changes the size or modified time also makes the holder read the file again.
 - **Hashes.** Count hashes are reused when size and time match. They describe the last count, not the file now.
 - **Root label.** `ROOT.sha256` hashes the resolved root path, not the contents. Moving the root requires a new index.
 - **Unlabelled indexes.** Keep old ones for reporting only. Build a new index and never add the label by hand.
 - **Exclusions.** The walk skips links, junctions, inaccessible entries and names with line breaks. The index also skips secret-looking names, skipped folders, unsupported types and oversized files.
 - **Secrets.** Detection uses names. A secret inside an ordinary source file can enter the index.
 - **Storage.** The index stores source text on disk and in RAM. Closing keeps the disk copy, and old text can remain after a file changes. Check `holder.ram_mb` in `status`, as nothing caps RAM.
-- **Isolation.** Neither a lane nor a copied job is a sandbox.- **Private files.** Keep `LIVE.json` private, as it holds the access token, port and root path. Never commit it, paste it or put it in a packet. Treat the whole lane as private too, because its logs, index and closing page can reveal paths or source text.
+- **Isolation.** Neither a lane nor a copied job is a sandbox.
+- **Private files.** Keep `LIVE.json` private, as it holds the access token, port and root path. Never commit it, paste it or put it in a packet. Treat the whole lane as private too, because its logs, index and closing page can reveal paths or source text.

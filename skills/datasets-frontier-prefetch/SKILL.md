@@ -16,7 +16,8 @@ Gather evidence first. A mention of this skill approves no launch, spending, sha
 - Group code questions with `questions.py pack`, then run `questions.py check` on the answers. See [grouped questions](references/meaning-packets.md#grouped-questions).
 - Survey a folder with `folder_packet.py`.
 - Count a big tree with `count.py`. A missing hash leaves copy status unverified.
-- Open a reusable RAM index with `lane.py open`. Add `--live-index LANE/index` to the meaning command for repeat searches. Check a live finding with `bridge.py confirm`. Finish a lane with `lane.py close`. See [live directory](references/live-directory.md).
+- Open a reusable RAM index with `lane.py open`. Use it only when `lane.py status` shows `held` and `live` true. With `held` false the lane has a count only. Add `--live-index LANE/index` to the meaning command for repeat searches. Finish a lane with `lane.py close`. See [live directory](references/live-directory.md).
+- Check a finding against the held text with `bridge.py confirm`. The holder detects edits by size and modified time, so read the file itself when an edit may have kept both.
 - Use [local Git](references/local-git.md) for commit subjects in a clone.
 - Batch three or more [GitHub reads](references/github-reads.md) with `prefetch.py`. Stop if `gh auth status` fails.
 
@@ -30,12 +31,12 @@ python -I -B "scripts/meaning_packet.py" --root project --reports-dir reports --
 ```
 
 - List project-relative paths in `files.json`, for example `["src/main.py"]`. For a search use one Markdown file per question in `reports/`.
-- Put `job` in a new folder outside the project.
-- Use `--keywords-only` to skip local embeddings. Retry with the wide packet only when evidence is missing.
+- Name a new `job` folder outside the project. The command refuses an existing one.
+- Use `--keywords-only` to skip local embeddings. Each `reports/NAME.md` gives `packets/NAME.md` and `packets/wide/NAME.md`. Retry with the wide packet only when evidence is missing.
 
 ## Produce a checked patch
 
-- Use `workflow.py` from Bare Agents. It calls `job_packet.py` automatically.
+- Use `workflow.py` from [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents). It calls `job_packet.py` automatically.
 - Run `plan` first. Execution needs explicit approval for data, model and spend.
 - Proposals go to a new folder. Applying one needs separate approval.
 - Use trusted checks only. Isolate any that run model-written code.
@@ -45,7 +46,7 @@ python -I -B "scripts/meaning_packet.py" --root project --reports-dir reports --
 - Confirm each packet covers the task.
 - Remove private material. [Secret screening](references/packets.md) checks names, not contents.
 - Record launches, retries and receipt costs. Write "unknown" without a receipt.
-- Match quotes to live source, then test behaviour.
+- Match quotes to the current files on disk, then test behaviour.
 - Read errors before retrying.
 - Ask only for missing facts that block the job.
 

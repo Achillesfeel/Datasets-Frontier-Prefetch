@@ -19,7 +19,7 @@ From the repo root with Python 3.10 or later, run the example question against P
 python -I -B skills/datasets-frontier-prefetch/scripts/meaning_packet.py --root skills/datasets-frontier-prefetch/scripts --report benchmarks/question.md --out-dir demo-packets --keywords-only --code-first --max-bytes 8000 --wide-bytes 24000
 ```
 
-Open `demo-packets/question.md`. Look for the numbered code that handles a rate limit. If the small packet misses the implementation, try `demo-packets/wide/question.md`. Both come from the same search.
+Expect exit 0 and one row with `"ok": true` and `"method": "keywords"`. Open `demo-packets/question.md`. Look for the numbered code that handles a rate limit. If the small packet misses the implementation, try `demo-packets/wide/question.md`. Both come from the same search. The run reads local files, makes no model call and leaves nothing running.
 
 ## What changed in the benchmark
 
@@ -54,7 +54,7 @@ python -I -B skills/datasets-frontier-prefetch/scripts/lane.py open skills/datas
 python -I -B skills/datasets-frontier-prefetch/scripts/lane.py status demo-lane
 ```
 
-Check both `held` and `live` before using the index. Run new questions against it while the background holder is up. The GPU can unload between batches while the index stays in RAM.
+`open` can exit 0 without a held index. Check both `held` and `live` in the status before using it. `held` false means the lane has a count only, and `why_not_held` gives the reason. `live` shows whether the holder answers now. Run new questions against the index while the background holder is up. The GPU can unload between batches while the index stays in RAM.
 
 ```sh
 python -I -B skills/datasets-frontier-prefetch/scripts/meaning_packet.py --root skills/datasets-frontier-prefetch/scripts --live-index demo-lane/index --report benchmarks/question.md --out-dir live-packets --code-first
@@ -62,7 +62,9 @@ python -I -B skills/datasets-frontier-prefetch/scripts/lane.py changed demo-lane
 python -I -B skills/datasets-frontier-prefetch/scripts/lane.py close demo-lane
 ```
 
-Close a lane you own even if a search fails. Read `demo-lane/CLOSE.md`. The disk index remains for reuse. Keep it private because it contains source text. [Refresh, compare and close](skills/datasets-frontier-prefetch/references/live-directory.md)
+Close a lane you own even if a search fails. Expect `"state": "closed"` and, for a held lane, `"holder_stopped": true`. Read `demo-lane/CLOSE.md`. The disk index remains for reuse. Keep it private because it contains source text. [Refresh, compare and close](skills/datasets-frontier-prefetch/references/live-directory.md)
+
+The holder detects an edit by file size and modified time. After an edit that keeps both, it can still return the old text. Read the file itself for anything that matters. [Limits](skills/datasets-frontier-prefetch/references/live-directory.md#limits)
 
 ## Hand the work over
 
@@ -76,7 +78,7 @@ Prefetch never launches those readers. Review each packet before sharing it. Exc
 /plugin install datasets-frontier-prefetch --marketplace Achillesfeel/Datasets-Frontier-Prefetch
 ```
 
-Already using the earlier marketplace? Switch from the earlier `prefetch` plugin to `datasets-frontier-prefetch`. Keep only one enabled copy. The Python commands and job format are unchanged. Check the reported version in a fresh session. The active skill is `datasets-frontier-prefetch:datasets-frontier-prefetch`. You can also use the scripts directly from a checkout.
+Already using the earlier marketplace? Switch from the earlier `prefetch` plugin to `datasets-frontier-prefetch`. Keep only one enabled copy. The Python commands and job format are unchanged. Check the reported version in a fresh session. The active skill is `datasets-frontier-prefetch:datasets-frontier-prefetch`. You can also use the scripts directly from a checkout. This marketplace also lists `datasets-frontier-bare-agents`, so install that plugin from one marketplace only.
 
 ## Verify the release
 
