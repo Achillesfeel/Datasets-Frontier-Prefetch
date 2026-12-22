@@ -13,6 +13,7 @@ spec.loader.exec_module(batch)
 def cli(b, args, reply):
     out, err = io.StringIO(), io.StringIO()
     with patch.object(b, "find_gh", return_value="gh"), patch.object(b.subprocess, "run", side_effect=reply), \
+         patch.object(b, "run_capped", lambda cmd, timeout, cap: (b.subprocess.run(cmd, timeout=timeout), False)), \
          patch("time.sleep", lambda s: None), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         try: code = b.main(args)
         except SystemExit as e: code = e.code

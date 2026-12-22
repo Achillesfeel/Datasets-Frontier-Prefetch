@@ -5,13 +5,13 @@ For immutable commit metadata, use the requested checkout when it contains the c
 - It drops repeated IDs.
 - One missing ID fails the whole command (exit 128, no output at all).
 - A tree, blob or tag ID prints its raw content.
-- Under a PTY it opens a pager and hangs.
+- In a terminal session it opens a scrolling viewer and waits for a key, so an agent hangs. `--no-pager` stops this.
 
-Set `GIT_NO_LAZY_FETCH=1` in the environment. Leave out the `--no-lazy-fetch` option, because git before 2.44 rejects it. Git 2.44 and later then fetch nothing from a promisor remote. On older git in a partial clone, a missing object can still be fetched, so check first with `git config --get-regexp 'remote\..*\.promisor'`.
+Set `GIT_NO_LAZY_FETCH=1` in the environment. Leave out the `--no-lazy-fetch` option, because git before 2.44 rejects it. Git 2.44 and later then fetch nothing from a promisor remote. On older git in a partial clone, a missing object can still be fetched, so check first: run `git --version`, then `git -C <checkout> config --get-regexp 'remote\..*\.promisor'`. If git is older than 2.44 and the check prints a line, do not run the steps below. Report the IDs as a gap, or read them from GitHub when that is in scope.
 
 1. Run `git cat-file --batch-check` over every input ID. It prints one line per input, in input order and with duplicates kept. Each line reads `<id> <type> <size>` or `<id> missing`.
 2. Run one `git --no-pager show` over the unique IDs whose type is `commit`, and map each `%H` to its subject.
-3. Rebuild the result in input order, with duplicates. On a local-only task, report each `missing` ID or non-commit type as a gap. When GitHub lookup is in scope, use it for those items and label each item's source. Keep the repository intact. Resolving metadata needs no checkout switch or fetch. Both examples use a checkout path and full hexadecimal object IDs. Substitute your own values before running them. Use Bash 4 or later for the first example. Copy a recipe; do not rebuild it from memory.
+3. Rebuild the result in input order, with duplicates. On a local-only task, report each `missing` ID or non-commit type as a gap. When GitHub lookup is in scope, use it for those items and label each item's source. Keep the repository intact. Resolving metadata needs no checkout switch or fetch. Both examples use a checkout path and full hexadecimal object IDs. Substitute your own values before running them. Save the first example as a file and run it with Bash 4 or later. Do not paste it into an interactive shell, because its `exit 1` closes that shell. Copy a recipe; do not rebuild it from memory.
 
 ```bash
 export GIT_NO_LAZY_FETCH=1
@@ -24,6 +24,7 @@ declare -A subj
 if [ "${#commits[@]}" -gt 0 ]; then
   while IFS=$'\t' read -r h s; do subj[$h]=$s; done < <(git --no-pager --no-replace-objects -C "$repo" show --no-patch --no-notes --no-show-signature --no-walk=unsorted --format='%H%x09%s' "${commits[@]}")
 fi
+[ "${#subj[@]}" -eq "${#commits[@]}" ] || { echo 'git show failed' >&2; exit 1; }
 for l in "${info[@]}"; do
   read -r i t _ <<<"$l"
   if [ "$t" = commit ]; then printf '%s\t%s\n' "$i" "${subj[$i]}"; else printf '%s\t[%s]\n' "$i" "$t"; fi

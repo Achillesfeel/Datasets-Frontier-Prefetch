@@ -1,6 +1,7 @@
 """Build a context packet (PREFETCH.md) for an agent: the code and tests its brief names, with line numbers."""
 import argparse
 from datetime import datetime, timezone
+import errno
 import fnmatch
 import itertools
 import json
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import unicodedata
 
 MAX_FILE_BYTES = 1_000_000
 MAX_TEST_LINES = 5
@@ -28,14 +30,14 @@ def has_quote(quote, text):
         return False
     left = r"(?<!\w)" if re.match(r"\w", quote[0]) else ""
     right = r"(?!\w)" if re.match(r"\w", quote[-1]) else ""
-    # A three-digit group that starts with 0 can only be part of a number such as 1,000. Other commas may be a list.
+    # 12,500 is one number: neither 12 nor 500 is in it. A list such as 80,443 looks the same, so quote it whole.
     if quote[-1].isdigit():
-        right += r"(?!\.\d)(?!,0\d\d(?!\d))"
+        right += r"(?!\.\d)(?!,\d{3}(?!\d))"
     elif re.search(r"\d\.\Z", quote):
         right += r"(?!\d)"
     if quote[0].isdigit():
         left += r"(?<!\d\.)"
-        if re.match(r"0\d\d(?!\d)", quote):
+        if re.match(r"\d{3}(?!\d)", quote):
             left += r"(?<!\d,)"
     elif re.match(r"\.\d", quote):
         left += r"(?<!\d)"
@@ -97,7 +99,7 @@ SECRET_NAMES = (".env", ".env.*", "*.env", "*.pem", "*.key", "*.pfx", "*.p12", "
                 "service-account*.json", ".netrc", ".npmrc", ".pypirc", ".htpasswd", ".git-credentials", ".pgpass",
                 ".dockercfg", "*.tfvars", "*.tfvars.json")
 SECRET_RX = re.compile("|".join(fnmatch.translate(pattern) for pattern in SECRET_NAMES))
-SECRET_FOLDERS = frozenset(("credentials", ".ssh", ".aws", ".gnupg", ".kube"))
+SECRET_FOLDERS = frozenset(("credentials", "secrets", ".secrets", ".ssh", ".aws", ".gnupg", ".kube"))
 SECRET_REASON = "looks like a secret; not opened"
 SKIP_FOLDERS = frozenset((".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".tox", ".nox",
                           ".mypy_cache", ".pytest_cache", ".ruff_cache"))
@@ -116,8 +118,11 @@ def secret_path(parts):
 def mentions(text):
     """(as written, path, line or None) for each file-like token in the brief, in order of mention."""
     found = []
-    for m in PATH_RX.finditer(text):
-        path = m.group(1).rstrip(".")
+    # A combining mark is not \w, so a decomposed name (e + U+0301, as ls and Finder give) is scanned with each
+    # mark as '_'. The lengths match, so the path is still taken from the brief exactly as written.
+    scan = "".join("_" if unicodedata.combining(c) else c for c in text)
+    for m in PATH_RX.finditer(scan):
+        path = text[m.start(1):m.end(1)].rstrip(".")
         line = int(m.group(2)) if m.group(2) else None
         if names_a_file(path, line):
             found.append((f"{path}:{line}" if line else path, path, line))
@@ -140,12 +145,39 @@ def locate(root, path):
     rel = target.relative_to(root)
     if secret_path(rel.parts):  # a link with an innocent name can point at a secret
         return None, SECRET_REASON
-    if not target.is_file():
+    try:
+        if not target.is_file():
+            return None, "not found"
+    except OSError as exc:  # a name longer than the file system takes, before Python 3.14
+        if exc.errno != errno.ENAMETOOLONG:
+            raise
         return None, "not found"
     size = target.stat().st_size
     if size > MAX_FILE_BYTES:
         return None, f"too large ({size} bytes; the limit is {MAX_FILE_BYTES})"
     return rel.as_posix(), None
+
+
+def as_listed(root, rel):
+    """rel spelled as its folders list it. A volume that ignores case or Unicode form opens a file under the
+    brief's spelling too, and resolve() keeps that spelling on POSIX."""
+    def fold(name):
+        return unicodedata.normalize("NFC", name).casefold()
+
+    here, parts = root, []
+    for part in rel.split("/"):
+        try:
+            names = os.listdir(here)
+        except OSError:
+            return rel
+        if part not in names:
+            same = [n for n in names if fold(n) == fold(part)]
+            if len(same) != 1:
+                return rel
+            part = same[0]
+        parts.append(part)
+        here = here / part
+    return "/".join(parts)
 
 
 def walk(root):
@@ -246,7 +278,10 @@ def test_mentions(root, tree, globs, wanted, batch=None):
         rel, st = batch.locate_test(rel) if batch else (locate(root, rel)[0], None)
         if rel is None:
             continue
-        body = batch.read_test(root / rel, st) if batch else read_lines(root / rel)[0]
+        try:
+            body = batch.read_test(root / rel, st) if batch else read_lines(root / rel)[0]
+        except OSError:  # a test file that cannot be read (left root-owned by a sudo run, say) is skipped like a binary one
+            continue
         if body is None:
             continue
         whole = "\n".join(body)
@@ -326,6 +361,8 @@ def build(root, brief, commands, span, globs, max_bytes, clock, batch=None):
     tree = batch.tree_for(root) if batch else walk(root)
     found = gather(root, tree, named, refresh=listed_before)
     if not found.wanted:
+        if not (found.missing or found.skipped):  # only prose labels such as Step:2, which gather leaves out
+            raise ValueError("the brief names no file (write each as path or path:line)")
         why = "; ".join(f"`{w}`: {r}" for w, r in {**found.missing, **found.skipped}.items())
         raise ValueError(f"none of the files the brief names could be read under the root ({why})")
     narrower = [s for s in NARROWER_SPANS if s < span]
@@ -337,7 +374,7 @@ def build(root, brief, commands, span, globs, max_bytes, clock, batch=None):
     while True:
         text = render(brief.name, when, commands, excerpts, tests, found.missing, found.skipped,
                       short_list(dropped, dropped_tests), max_bytes)
-        size = len(text.encode("utf-8"))
+        size = len(text.encode("utf-8", errors="replace"))  # a file name may hold a lone surrogate
         if size <= max_bytes:
             break
         if not (tests or excerpts):
@@ -348,9 +385,13 @@ def build(root, brief, commands, span, globs, max_bytes, clock, batch=None):
             continue
         while len(tests) > 1 and size > max_bytes:  # at least this much is over, so drop it all before the next render
             _, label, shown = tests.pop()
-            size -= sum(len(excerpt_block(head, hits).encode("utf-8")) + 1 for head, hits in shown)
+            size -= sum(len(excerpt_block(head, hits).encode("utf-8", errors="replace")) + 1 for head, hits in shown)
             dropped.append(label)
             dropped_tests += 1
+        while not tests and len(excerpts) > 1 and size > max_bytes:  # the same for excerpts, last one first
+            _, label, shown = excerpts.pop()
+            size -= sum(len(excerpt_block(head, hits).encode("utf-8", errors="replace")) + 1 for head, hits in shown)
+            dropped.append(label)
         if size > max_bytes:  # the lowest priority goes first: tests, then the last excerpt
             dropped_tests += bool(tests)
             dropped.append((tests or excerpts).pop()[1])
@@ -406,6 +447,7 @@ def gather(root, tree, named, refresh=False):
                 continue
             rel, reason = locate(root, hits[0])
         elif rel is not None:
+            rel = as_listed(root, rel)
             found.direct.add(rel)
         if rel is not None:
             if rel not in found.loaded:
@@ -523,7 +565,11 @@ def is_packet(path, marker=MARKER):
 def write_packet(out, data):
     """Put the complete packet in place in one step, so an interrupted write leaves the old one."""
     out = Path(os.path.realpath(out))  # a link keeps pointing at its target
-    tmp = out.with_name(f".prefetch-{os.getpid()}.tmp")
+    if not on_windows() and out.exists() and not out.stat().st_mode & 0o222:
+        # root ignores mode bits, so the open below would not refuse a read-only packet
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(out))
+    # The PID alone is not unique: containers that share a folder have separate PID namespaces.
+    tmp = out.with_name(f".prefetch-{os.getpid()}-{os.urandom(8).hex()}.tmp")
     try:
         tmp.write_bytes(data)
         if out.exists():
@@ -540,20 +586,37 @@ def write_packet(out, data):
             pass
 
 
+def out_path(item):
+    return Path(item["out"]) if item.get("out") else Path(item["brief"]).parent / "PREFETCH.md"
+
+
+def check_outputs(items):
+    """Refuse a list in which two briefs write one packet: the second would replace the first and both rows would say ok."""
+    seen = {}
+    for item in items:
+        out = out_path(item)
+        key = os.path.normcase(os.path.realpath(out))
+        if sys.platform == "darwin":                     # its volumes ignore case and Unicode form, and normcase does nothing there
+            key = unicodedata.normalize("NFC", key).casefold()
+        if key in seen:
+            raise ValueError(f"{seen[key]} and {item['brief']} would both write {out}: give each its own out")
+        seen[key] = item["brief"]
+
+
 def make_packet(index, item, clock, batch=None):
     """Build and write one packet; every failure becomes a row with ok false and a plain error."""
     brief = Path(item["brief"])
-    out = Path(item["out"]) if item.get("out") else brief.parent / "PREFETCH.md"
+    out = out_path(item)
     row = {"index": index, "brief": str(brief), "out": str(out), "ok": False, "bytes": 0, "files": [], "tests": [],
            "dropped": [], "error": ""}
     try:
-        if out.exists() and not (out.is_file() and is_packet(out)):
-            raise ValueError(f"refusing to replace {out}: it is not a packet this script wrote")
         if out.exists() and brief.exists() and out.samefile(brief):
             raise ValueError(f"refusing to replace {out}: it is the brief itself; give another --out")
+        if out.exists() and not (out.is_file() and is_packet(out)):
+            raise ValueError(f"refusing to replace {out}: it is not a packet this script wrote")
         text, files, tests, dropped, warning, named = build(Path(item["root"]), brief, item["commands"], item["span"],
                                                      item["tests"], item["max_bytes"], clock, batch)
-        data = text.encode("utf-8")
+        data = text.encode("utf-8", errors="replace")
         write_packet(out, data)
     except (OSError, ValueError) as exc:
         row["error"] = str(exc)
@@ -586,7 +649,7 @@ def list_items(text, defaults):
             continue
         try:
             item = json.loads(line)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:  # nesting too deep for the parser is a RecursionError
             raise ValueError(f"list file line {number} is not JSON: {exc}") from None
         if not isinstance(item, dict):
             raise ValueError(f"list file line {number} is not a JSON object.")
@@ -601,6 +664,9 @@ def list_items(text, defaults):
         for key in ("root", "brief"):
             if not item.get(key):
                 raise ValueError(f"list file line {number} needs {key!r}.")
+        for key in ("span", "max_bytes"):
+            if key in item and item[key] < 1:
+                raise ValueError(f"list file line {number}: {key} must be 1 or greater.")
         items.append({**defaults, **item})
     return items
 
@@ -627,7 +693,8 @@ def main(argv=None, clock=None):
                              + ", ".join(DEFAULT_TESTS) + ".")
     parser.add_argument("--list-file", type=Path,
                         help="One JSON object a line: root and brief, and optionally out, commands, span, max_bytes, "
-                             "tests. The options above fill in what a line leaves out.")
+                             "tests. --command, --span, --max-bytes and --tests fill in what a line leaves out; "
+                             "--root, --brief and --out cannot be combined with --list-file.")
     parser.add_argument("--jsonl", action="store_true",
                         help="Print each row as a JSON line (with 'index') as soon as it finishes.")
     args = parser.parse_intermixed_args(argv)
@@ -646,6 +713,7 @@ def main(argv=None, clock=None):
         else:
             items = []
         items = [check_item(item) for item in items]
+        check_outputs(items)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     if not items:

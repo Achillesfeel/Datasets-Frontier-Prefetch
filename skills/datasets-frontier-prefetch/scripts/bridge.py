@@ -13,7 +13,8 @@ the project. The holder searches its index but reads the current file from disk 
 
 INDEX can be left out when the PREFETCH_LIVE variable names it. Paths are relative to the live directory, with
 forward slashes. Exit 0 with an answer, 2 for bad usage (too many arguments too: a quote the shell split up is never
-checked in part), 3 when the directory is not live, 4 when the holder refused.
+checked in part) or an --out that cannot be written, 3 when the directory is not live, 4 when the holder refused or
+gave an answer this cannot read.
 """
 import json
 import os
@@ -103,30 +104,49 @@ def main(argv):
     if len(rest) != TAKES[verb]:
         print(f"{verb} takes {TAKES[verb]} argument(s) and got {len(rest)}; put quotes around a text with spaces\n\n{__doc__}")
         return 2
+    try:                                    # the numbers the user typed: only these are bad usage
+        if verb == "confirm":
+            rest[1] = int(rest[1])
+        elif verb == "lines":
+            rest[1], rest[2] = int(rest[1]), int(rest[2])
+        elif verb == "find":
+            opt["--limit"] = int(opt.get("--limit", 20))
+        elif verb == "ask":
+            opt["--max-bytes"] = int(opt.get("--max-bytes", 24000))
+    except ValueError:
+        print(__doc__)
+        return 2
     try:
         if verb == "confirm":
-            out = call(index, "/confirm", {"path": rest[0], "line": int(rest[1]), "quote": rest[2]})
+            out = call(index, "/confirm", {"path": rest[0], "line": rest[1], "quote": rest[2]})
             print(("CONFIRMED" if out.get("confirmed") else "NOT CONFIRMED") + (" on that exact line" if out.get("on_that_exact_line") else "")
                   + f": {out.get('note', '')}")
             for n, s in out.get("lines", []):
                 print(f"{n:5}  {s}")
             return 0
         if verb == "lines":
-            out = call(index, "/lines", {"path": rest[0], "first": int(rest[1]), "last": int(rest[2])})
+            out = call(index, "/lines", {"path": rest[0], "first": rest[1], "last": rest[2]})
             print(f"{rest[0]}: {out.get('note', '')}")
             for n, s in out.get("lines", []):
                 print(f"{n:5}  {s}")
             return 0
         if verb == "find":
-            out = call(index, "/find", {"text": rest[0], "limit": int(opt.get("--limit", 20))})
+            out = call(index, "/find", {"text": rest[0], "limit": opt["--limit"]})
             print(f"{out['places_in_all']} places in all; showing {len(out['shown'])} distinct")
             for h in out["shown"]:
                 print(f"{h['path']}:{h['line']}  {h['text']}" + (f"   ({h['identical_places']} identical places)" if h["identical_places"] > 1 else ""))
             return 0
         if verb == "ask":
-            out = call(index, "/ask", {"report": rest[0], "max_bytes": int(opt.get("--max-bytes", 24000))})
+            out = call(index, "/ask", {"report": rest[0], "max_bytes": opt["--max-bytes"]})
+            if not isinstance(out.get("packet"), str):      # before --out is opened, which empties it
+                raise ValueError("it holds no packet")
             if "--out" in opt:
-                Path(opt["--out"]).write_text(out["packet"], encoding="utf-8", newline="\n")
+                try:
+                    with open(opt["--out"], "w", encoding="utf-8", errors="replace", newline="\n") as f:     # Path.write_text takes newline= only from 3.10
+                        f.write(out["packet"])
+                except OSError as exc:
+                    print(f"cannot write --out {opt['--out']}: {type(exc).__name__}: {exc}")
+                    return 2
                 print(json.dumps({k: v for k, v in out.items() if k != "packet"}))
             else:
                 print(out["packet"])
@@ -136,10 +156,24 @@ def main(argv):
             return 0
         print(json.dumps(call(index, "/" + verb, {}), indent=1))
         return 0
-    except ValueError:
-        print(__doc__)
-        return 2
+    except ValueError as exc:
+        print(f"unexpected answer from the holder: {exc}")
+        return 4
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    code = 0
+    try:
+        try:
+            code = main(sys.argv[1:])
+        except SystemExit as exc:       # call() exits 3 or 4 itself; flush before leaving all the same
+            code = exc.code
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # The reader closed the pipe early (`| head`): that is no error and no traceback. Point stdout at the
+        # null device so the flush Python does at exit is quiet too.
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
+    sys.exit(code)

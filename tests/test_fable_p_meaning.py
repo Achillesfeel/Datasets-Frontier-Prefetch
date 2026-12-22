@@ -138,12 +138,19 @@ class Writes(Base):
 
     def test_an_interrupted_write_leaves_the_old_packet_whole(self):  # F193
         self.assertTrue(self.build()[0]["ok"])
-        before, real = (self.out / "a.md").read_bytes(), Path.write_text
+        before = (self.out / "a.md").read_bytes()
 
-        def cut(path, text, **more):
-            real(path, text[:50], **more)
-            raise KeyboardInterrupt
-        with unittest.mock.patch.object(Path, "write_text", cut), self.assertRaises(KeyboardInterrupt):
+        def cut(path, mode="r", **more):
+            fh = open(path, mode, **more)
+            if "w" in mode:
+                real = fh.write
+
+                def write(text):
+                    real(text[:50])
+                    raise KeyboardInterrupt
+                fh.write = write
+            return fh
+        with unittest.mock.patch.object(mp, "open", cut, create=True), self.assertRaises(KeyboardInterrupt):
             self.build()
         self.assertEqual((self.out / "a.md").read_bytes(), before)
         self.assertEqual(len(list(self.out.iterdir())), 1)

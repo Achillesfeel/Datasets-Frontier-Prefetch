@@ -7,9 +7,10 @@ Three things, all released when the holder's process ends:
   - Memory. The process's minimum working set is raised to what it holds, so Windows keeps it in RAM and does
     not page it out while other work runs.
   - Sleep. The computer is asked not to sleep while the holder is live.
-On systems that are not Windows it does nothing and says so.
+On systems that are not Windows it reserves nothing and says so. File records are still appended, without a lock.
 """
 import ctypes
+import errno
 import os
 from pathlib import Path
 
@@ -27,6 +28,7 @@ class Reservation:
         self.handles = {}
         self.windows = os.name == "nt"
         self.append_handle = None
+        self.append_name = "files.jsonl"
         self.notes = []                         # what took effect and what did not; the holder shows it in LIVE.json
         if self.windows:
             self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -58,6 +60,7 @@ class Reservation:
 
     def open_append(self, name="files.jsonl"):
         """The single handle through which file records are added. Others may read the file, none may write it."""
+        self.append_name = name
         if not self.windows:
             return
         h = self.k32.CreateFileW(str(self.dir / name), FILE_APPEND_DATA, SHARE_READ, None, OPEN_ALWAYS, 0, None)
@@ -68,9 +71,16 @@ class Reservation:
 
     def append(self, text):
         data = text.encode("utf-8")
+        if self.append_handle is None:          # nothing reserved (not Windows, or the open failed): add the record without a lock
+            with open(self.dir / self.append_name, "ab") as f:
+                f.write(data)
+            return
         done = ctypes.c_uint32(0)
-        if not self.k32.WriteFile(self.append_handle, data, len(data), ctypes.byref(done), None) or done.value != len(data):
-            raise OSError(ctypes.get_last_error(), "the reserved append failed")
+        if not self.k32.WriteFile(self.append_handle, data, len(data), ctypes.byref(done), None):
+            code = ctypes.get_last_error()
+            raise ctypes.WinError(code, f"the reserved append failed: {ctypes.FormatError(code).strip()}")
+        if done.value != len(data):
+            raise OSError(errno.EIO, f"the reserved append failed: wrote {done.value} of {len(data)} bytes")
 
     def pin_memory(self, megabytes):
         """Ask Windows to keep this much of the process in RAM."""

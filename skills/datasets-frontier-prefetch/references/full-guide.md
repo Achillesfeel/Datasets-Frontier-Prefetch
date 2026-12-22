@@ -20,7 +20,7 @@ Start with the [short guide](../SKILL.md). From this skill folder use `python -I
 
 ## Meaning packet
 
-A one-off search can write two widths from a single ranking. Use one Markdown report per question. Each `reports/NAME.md` gives `packets/NAME.md` and, with `--wide-bytes`, `packets/wide/NAME.md`.
+Write one Markdown file per question in `reports/`. Each `reports/NAME.md` produces `packets/NAME.md`. Add `--wide-bytes` to also get `packets/wide/NAME.md`, a second packet at that byte size from the same search.
 
 ```sh
 python -I -B scripts/meaning_packet.py --root project --reports-dir reports --out-dir packets --code-first --max-bytes 8000 --wide-bytes 24000 --keywords-only
@@ -36,11 +36,15 @@ python -I -B "scripts/packet.py" --root "<project>" --brief "<job>/BLOCK.md" --c
 
 - `--root` is the folder the brief's paths belong to. Paths in the brief must resolve inside that root. The brief itself can live elsewhere.
 - `--command` is a test or run command for the agent, copied verbatim. Repeat it for more.
-- The packet is written as `PREFETCH.md` beside the brief. For many briefs at once, pass `--list-file`.
+- The packet is written as `PREFETCH.md` beside the brief. An earlier packet there is replaced; any other file is refused. Give `--out` to write it outside the project. For many briefs at once, pass `--list-file`.
 
-It holds the commands, the numbered lines around each named line, and the test lines that mention each named file, under `--max-bytes` (default 24,000). Put this line in each agent's prompt.
+It holds the commands, the numbered lines around each named line, and the test lines that mention each named file, under `--max-bytes` (default 24,000).
 
-> Read `PREFETCH.md` first: it holds the code and tests your brief names, with line numbers. Open a file only for what the packet lacks.
+For an agent that can open files, put this line in its prompt. Replace `<job>` with the brief's folder, written as a path the agent can open.
+
+> Read `<job>/PREFETCH.md` first: it holds the code and tests your brief names, with line numbers. Open a file only for what the packet lacks.
+
+A reader with no tools cannot open the file. Give it the packet in its prompt and leave this line out. See [Ask a reader](#ask-a-reader).
 
 ## Folder packet
 
@@ -60,7 +64,7 @@ Prefetch launches no reader. The chat that launches the readers runs these scrip
 
 ## Keep a live project
 
-1. Run `lane.py open` with a model and a lane directory outside the project. Continue only when `lane.py status` shows `held` and `live` true. With `held` false the lane has a count only.
+1. Ask the user before you open a lane. `lane.py open` starts a holder process. It keeps an embedding index in RAM and runs until `lane.py close`. Name the model and the lane directory when you ask. After approval, run `lane.py open` with that model and a lane directory outside the project. Continue only when `lane.py status` shows `held` true and `live` true. With `held` false the lane has a count only.
 2. Ask `meaning_packet.py` for both widths or query `bridge.py` for a known line.
 3. Run `lane.py changed` and `lane.py check` before using a finding. A current holder re-reads the file for confirmation. Search and change lists still depend on size and modified time.
 4. Close only the lane you own. Inspect its closing page. Keep the SSD data private.

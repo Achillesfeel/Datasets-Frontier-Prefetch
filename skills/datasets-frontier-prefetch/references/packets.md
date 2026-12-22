@@ -10,13 +10,13 @@ Use this page to check a packet's rules, limits or omissions.
 ## Cost and authority
 
 - **Free steps** are building and inspecting packets. Both scripts run locally with no model calls or network requests.
-- **Get authority** to read the source and write to the output folder.
+- **Have the user's approval** to read the source and write to the output folder.
 - **Get authority** before you send a packet to an agent or service. This shares its contents and may use paid allowance.
 - **Get authority** before you run anything under **How to run**. The script copies those commands but never runs them.
 
 ## Smallest check
 
-Run commands from the skill folder. In a clone it is `skills/datasets-frontier-prefetch`. Use `python3` instead of `python` on Linux. Replace `WORK` with an existing folder outside the source tree.
+Run commands from the skill folder. In a clone it is `skills/datasets-frontier-prefetch`. Use `python3` instead of `python` on Linux and macOS. Replace `WORK` with an existing folder outside the source tree.
 
 Save this line as `WORK/brief.md`.
 
@@ -53,7 +53,7 @@ Try one real brief or small folder before you broaden the run.
 - The script refuses absolute paths, even inside the root.
 - It resolves `..` and links, then refuses targets outside the root.
 - It searches by exact file name when a path is missing. It uses a single match and normally labels it `found by name`. Check that it is the right file.
-- It lists no match or several matches under **Not found**.
+- A path with no match, or with several matches, goes under **Not found**.
 - The search skips secret, Git, dependency and cache folders.
 
 ### Excerpts and tests
@@ -63,12 +63,12 @@ Try one real brief or small folder before you broaden the run.
 - A line past the end adds a note and shows the start of the file.
 - Test matching looks for a named file's stem and shows up to five lines per test file.
 - A match does not prove coverage, and the script never runs tests.
-- `--tests` replaces the default globs. Repeat it for more patterns.
+- `--tests` replaces the default patterns: `tests/**/*.py`, `**/test_*.py`, `**/*_test.py`, `**/*.test.*` and `**/*.spec.*`. Repeat it for more patterns.
 
 ### Limits and omissions
 
 - `--max-bytes` defaults to 24,000 and caps the whole packet.
-- The script first drops test mentions, then narrows excerpts to 20, 15 and 12 lines either side, then drops the last excerpts.
+- The script first drops test mentions, then narrows excerpts to 20, 15 and 12 lines either side (only the steps below your `--span`), then drops the last excerpts.
 - It skips files over 1,000,000 bytes and files with a zero byte in the first 8,192 bytes.
 - It skips unreadable-by-rule test files without listing them.
 - `ok: true` does not mean complete. The row's `dropped` field covers size cuts only.
@@ -78,7 +78,7 @@ Try one real brief or small folder before you broaden the run.
 
 ### Several briefs
 
-Save one JSON object per line. Only `root` and `brief` are required.
+Save one JSON object per line as `WORK/briefs.jsonl`. Only `root` and `brief` are required.
 
 ```json
 {"root": ".", "brief": "WORK/brief.md", "out": "WORK/one.md", "span": 20}
@@ -89,10 +89,9 @@ python -I -B scripts/packet.py --list-file "WORK/briefs.jsonl" --jsonl
 ```
 
 - Paths in the list start from the current folder, not the list file.
-- Give each brief its own `out`. Briefs in one folder otherwise share `PREFETCH.md`, and the last one wins.
+- Give each brief its own `out`. Two briefs that would write one file, such as two in one folder that both default to `PREFETCH.md`, are refused with exit 2 before anything is written.
 - Do not combine `--list-file` with `--root`, `--brief` or `--out`.
-- Consecutive briefs with the same root share a file listing and cached test text. A path that is not found gets a fresh listing, but a bare label such as `Step:2` does not.
-- The cache checks file identity, size and modification time. Matching metadata does not prove unchanged content, so start a new command after test files change.
+- Start a new command after test files change. Consecutive briefs with the same root reuse one file listing and cached test text. The cache checks file identity, size and modification time, not content.
 
 ## Folder packets
 
@@ -127,7 +126,7 @@ python -I -B scripts/packet.py --list-file "WORK/briefs.jsonl" --jsonl
 - An empty brief, a missing root or no readable named file fails that row.
 - `packet.py` needs an existing output folder. `folder_packet.py` creates one.
 - Both scripts replace an earlier packet of their own type without asking. They refuse other existing files. `packet.py` also refuses to write over the brief itself.
-- A `note` appears when the source exceeds 60,000 bytes. It recommends a bare-agents run and blocks nothing.
+- A `note` appears when the files a brief names hold more than 60,000 bytes. It suggests handing the reading to [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents) and blocks nothing.
 - Code packets record their build time. Rebuild after the source changes.
 
 ## Secrets

@@ -61,6 +61,7 @@ except subprocess.TimeoutExpired:
 def cli(args, reply, sleep=lambda seconds: None):
     out, err = io.StringIO(), io.StringIO()
     with patch.object(batch, "find_gh", return_value="gh"), patch.object(batch.subprocess, "run", side_effect=reply), \
+            patch.object(batch, "run_capped", lambda cmd, timeout, cap: (batch.subprocess.run(cmd, timeout=timeout), False)), \
             patch("time.sleep", sleep), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         try:
             code = batch.main(args)

@@ -7,6 +7,9 @@ build can be stopped and started as often as you like: it stops cleanly at --sec
 appears in INDEX, or on Ctrl-C, and the next build carries on. A file is redone only when its size or modified
 time changed. A chunk whose exact text was seen before, anywhere in the tree, is never embedded twice.
 
+build refuses, with exit code 3 and the paths named, when a folder under ROOT could not be listed or a file could
+not be measured. A file the scan could not see is not a deleted file, so nothing is removed from the index.
+
 The meter prints, every --meter seconds (default 10): files done of files to do, megabytes read, chunks seen, chunks that were
 new, the rates, and where the time went. Three things can limit a run and the meter names the one that does:
   SSD   reading the files          CPU   cutting, hashing and tokenising          GPU   embedding
@@ -15,8 +18,10 @@ new, the rates, and where the time went. Three things can limit a run and the me
 8,192 above. Time the intended workload before changing the batch size.
 """
 import argparse
+import collections
 import json
 import queue
+import signal
 import sys
 import threading
 import time
@@ -36,6 +41,7 @@ if __name__ != "__main__" or sys.argv[1:2] not in (["status"], ["-h"], ["--help"
 EMBED_AT = 1024           # new chunks gathered before the card is called
 READERS = 16              # files read at once: an SSD answers several requests together
 METER_S = 10              # seconds between meter lines
+UNSEEN_EXIT = 3           # build refused: the scan could not list a folder or measure a file
 
 
 class Meter:
@@ -83,9 +89,16 @@ def build(a):
     (out / "STOP").unlink(missing_ok=True)      # left from an earlier stop; one that appears from here on is honoured
     meter = Meter()
     t = time.perf_counter()
-    texts = [(rel, size) for rel, size in mp.folder_packet.scan(root)[0]
+    unseen = []               # folders the scan could not list and files it could not measure
+    texts = [(rel, size) for rel, size in mp.folder_packet.scan(root, unseen=unseen)[0]
              if Path(rel).suffix.lower() in mp.CODE and size <= mp.MAX_FILE_BYTES]
     scan_s = time.perf_counter() - t
+    if unseen:                # not seen is not deleted: refuse before anything is removed from the index
+        saver.close()
+        names = ", ".join(mp.folder_packet.printable(n) for n in unseen[:10]) + (", ..." if len(unseen) > 10 else "")
+        print(f"build refused: {len(unseen):,} folders or files under {root} could not be listed or measured ({names}). "
+              f"Nothing was removed from the index; run build again when they can be read.", file=sys.stderr, flush=True)
+        raise SystemExit(UNSEEN_EXIT)
     todo = to_do(root, texts, saver.done)
     if todo:
         t = time.perf_counter()
@@ -99,6 +112,7 @@ def build(a):
           f"{len(texts) - len(todo):,} | to do {len(todo):,} | on disk {len(saver.known):,} chunks | card {g.device}", flush=True)
     stop = threading.Event()
     q = queue.Queue(maxsize=256)
+    unread = []               # files that could not be read; each is named on stderr and they are counted in the last line
     failed = []               # errors from the reader or from single files; the first is raised again once the index is saved
 
     def load_one(rel):
@@ -112,12 +126,26 @@ def build(a):
             t2 = time.perf_counter()
             cs = file_chunks(mp.code_packet.decode(data)[0])
             return rel, st.st_size, st.st_mtime_ns, len(data), cs, t2 - t1, time.perf_counter() - t2
-        except OSError:
+        except FileNotFoundError:      # gone since the scan: nothing to index
+            return None
+        except OSError as exc:         # locked or no permission: skipped, and its old record, if any, stays as it was
+            print(f"could not read {rel}: {exc!r}", file=sys.stderr, flush=True)
+            unread.append(rel)
             return None
         except Exception as exc:       # one bad file must not keep the files after it out of the index
             print(f"could not index {rel}: {exc!r}", file=sys.stderr, flush=True)
             failed.append(exc)
             return None
+
+    def put(item):
+        """Queue an item for the main loop. False once the run has stopped: nothing reads the queue from then on."""
+        while not stop.is_set():
+            try:
+                q.put(item, timeout=0.5)
+                return True
+            except queue.Full:
+                pass
+        return False
 
     def reader():
         from concurrent.futures import ThreadPoolExecutor
@@ -131,8 +159,10 @@ def build(a):
                     meter.s["ssd"] += item[5]
                     meter.s["cpu"] += item[6]
                     t4 = time.perf_counter()
-                    q.put(item[:5])
+                    sent = put(item[:5])
                     meter.s["blocked"] += time.perf_counter() - t4
+                    if not sent:           # stopped: leave, so the pool is shut down
+                        return
 
     def run_reader():
         try:
@@ -140,7 +170,7 @@ def build(a):
         except BaseException as exc:
             failed.append(exc)
         finally:
-            q.put(None)            # always sent, or the main loop would wait forever
+            put(None)              # sent while the main loop still reads, or it would wait forever
 
     def ticker():
         while a.meter > 0 and not stop.wait(a.meter):
@@ -148,57 +178,79 @@ def build(a):
 
     threading.Thread(target=run_reader, daemon=True).start()
     threading.Thread(target=ticker, daemon=True).start()
-    buf_h, buf_t, seen = [], [], set()
+    buf, seen = [], set()         # (hash, text) pairs: one append, so Ctrl-C cannot leave a hash without its text
+    held = collections.deque()    # file records that wait here until the chunks still in the buffer are saved
     deadline = time.perf_counter() + a.seconds if a.seconds else None
     why = "finished"
 
     def flush():
-        if buf_h:
-            saver.add(buf_h, g.embed(buf_t), buf_t)
-            buf_h.clear()
-            buf_t.clear()
+        if buf:
+            hashes, bodies = [h for h, _ in buf], [t for _, t in buf]
+            vecs = g.embed(bodies)
+            # Ctrl-C is held back while the batch changes hands, so the flush after a stop cannot hand it over twice.
+            hold = threading.current_thread() is threading.main_thread() and signal.getsignal(signal.SIGINT) is not None
+            got = []
+            old = signal.signal(signal.SIGINT, lambda *sig: got.append(sig)) if hold else None
+            try:
+                saver.add(hashes, vecs, bodies)
+                buf.clear()
+            finally:
+                if hold:
+                    signal.signal(signal.SIGINT, old)
+            if got and callable(old):
+                old(*got[0])               # the held Ctrl-C is delivered now, to the handler that was there
+        while held:               # every chunk of these files is with the saver now
+            saver.add_file(held.popleft())
 
     try:
-        while True:
-            if deadline and time.perf_counter() > deadline:
-                why = f"stopped at {a.seconds}s"
-                break
-            if (out / "STOP").exists():
-                why = "stopped by the STOP file"
-                break
-            t1 = time.perf_counter()
-            try:
-                item = q.get(timeout=0.5)      # wake up to look at the deadline, STOP and Ctrl-C again
-            except queue.Empty:
-                continue
-            finally:
-                meter.s["starved"] += time.perf_counter() - t1
-            if item is None:
-                break
-            rel, size, mtime, nbytes, cs = item
-            for a1, b1, body, h in cs:
-                meter.n["chunks"] += 1
-                if h not in saver.known and h not in seen:
-                    seen.add(h)
-                    buf_h.append(h)
-                    buf_t.append(f"{rel}\n{body}")
-                    meter.n["new"] += 1
-            if len(buf_h) >= EMBED_AT:
-                flush()
-            saver.pending.update(buf_h)            # this file must wait for the chunks still in the buffer
-            saver.add_file({"p": rel, "s": size, "m": mtime, "c": [[x[0], x[1], x[3]] for x in cs]})
-            meter.n["files"] += 1
-            meter.n["bytes"] += nbytes
-    except KeyboardInterrupt:
-        why = "stopped by Ctrl-C"
-    stop.set()
-    flush()
+        try:
+            while True:
+                if deadline and time.perf_counter() > deadline:
+                    why = f"stopped at {a.seconds}s"
+                    break
+                if (out / "STOP").exists():
+                    why = "stopped by the STOP file"
+                    break
+                t1 = time.perf_counter()
+                try:
+                    item = q.get(timeout=0.5)      # wake up to look at the deadline, STOP and Ctrl-C again
+                except queue.Empty:
+                    continue
+                finally:
+                    meter.s["starved"] += time.perf_counter() - t1
+                if item is None:
+                    break
+                rel, size, mtime, nbytes, cs = item
+                for a1, b1, body, h in cs:
+                    meter.n["chunks"] += 1
+                    if h not in saver.known and h not in seen:
+                        seen.add(h)
+                        name = rel.encode("utf-8", "replace").decode("utf-8")      # a name that is not UTF-8 holds lone surrogates, which no tokeniser takes
+                        buf.append((h, f"{name}\n{body}"))
+                        meter.n["new"] += 1
+                held.append({"p": rel, "s": size, "m": mtime, "c": [[x[0], x[1], x[3]] for x in cs]})
+                if len(buf) >= EMBED_AT or not buf:
+                    flush()
+                meter.n["files"] += 1
+                meter.n["bytes"] += nbytes
+        except KeyboardInterrupt:
+            why = "stopped by Ctrl-C"
+        stop.set()
+        flush()
+    except BaseException:         # a failed card call, a full disk, a second Ctrl-C: keep what is already saved
+        stop.set()
+        try:
+            saver.close()
+        except Exception as exc:  # must not hide the failure that brought us here
+            print(f"could not save the index after a failure: {exc!r}", file=sys.stderr, flush=True)
+        raise
     saver.close()
     if failed:
         raise failed[0]
     print(meter.line(g, saver), flush=True)
     print(f"{why} | index now holds {saver.manifest['files']:,} files and {saver.manifest['vectors']:,} vectors in {len(saver.manifest['shards'])} shards "
-          f"| the card waited for files {meter.s['starved']:.0f}s; the reader waited for the card {meter.s['blocked']:.0f}s", flush=True)
+          f"| the card waited for files {meter.s['starved']:.0f}s; the reader waited for the card {meter.s['blocked']:.0f}s"
+          + (f" | could not read {len(unread):,} files, left as they were" if unread else ""), flush=True)
 
 
 def status(a):

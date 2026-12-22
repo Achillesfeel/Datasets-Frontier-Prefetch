@@ -36,7 +36,7 @@ def test_f157_build_stops_while_starved_and_next_build_carries_on(tmp_path, monk
     monkeypatch.setattr(index.gpu, "Gpu", lambda *a, **k: card, raising=False)
     monkeypatch.setattr(index.save, "Saver", lambda *a, **k: saver)
     monkeypatch.setattr(index.count, "bind_root", lambda *a, **k: tmp_path)
-    monkeypatch.setattr(index.mp.folder_packet, "scan", lambda r: ([(n, len(n)) for n in names], []))
+    monkeypatch.setattr(index.mp.folder_packet, "scan", lambda r, **kw: ([(n, len(n)) for n in names], []))
 
     def run(step, seconds=0):
         held, error = threading.Event(), None         # held is set only after build has returned

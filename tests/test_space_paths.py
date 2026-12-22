@@ -84,7 +84,7 @@ class HolderSpaceTests(unittest.TestCase):
     def test_a_file_under_a_root_with_a_space_is_read(self):
         held = holder.Held.__new__(holder.Held)
         held.root, held.files, reads = self.root, {}, []
-        held._reindex = lambda rels: reads.extend(rels) or 0
+        held._reindex = lambda rels, *unread: reads.extend(rels) or 0
         ok, note = held.current("sub dir/my file.py")
         self.assertTrue(ok, note)
         self.assertEqual(reads, ["sub dir/my file.py"])

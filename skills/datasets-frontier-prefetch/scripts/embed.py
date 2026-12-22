@@ -56,7 +56,7 @@ class Gpu:
             for r, row in enumerate(part):
                 arr[r, :len(row)] = row
                 mask[r, :len(row)] = 1
-            mask[real:, 0] = 1                      # an empty row still needs one token to attend to
+            mask[mask.sum(1) == 0, 0] = 1           # an empty row still needs one token to attend to
             feed = {"input_ids": arr, "attention_mask": mask, "token_type_ids": np.zeros_like(arr)}
             hidden = self.sess.run(None, {k: v for k, v in feed.items() if k in self.inputs})[0]
             if self.pool == "cls":

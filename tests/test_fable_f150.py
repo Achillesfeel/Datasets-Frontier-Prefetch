@@ -38,7 +38,7 @@ class Saver:
     "meaning_packet": """
 from types import SimpleNamespace
 CHUNK, STEP, CODE, MAX_FILE_BYTES = 40, 30, {".py"}, 1000
-folder_packet = SimpleNamespace(scan=lambda root: ([("a.py", 5)],))
+folder_packet = SimpleNamespace(scan=lambda root, **kw: ([("a.py", 5)],))
 code_packet = SimpleNamespace(decode=lambda data: (data.decode(),))
 def file_chunks(text): return [(1, 1, text, "h")]
 """,

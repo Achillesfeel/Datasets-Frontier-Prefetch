@@ -2,10 +2,15 @@
 import contextlib
 import inspect
 import io
+import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
+
+
+# An index whose last write failed keeps its writer lock until the process ends, so Windows cannot delete its folder yet.
+LEFT = {"ignore_cleanup_errors": True} if sys.version_info >= (3, 10) else {}
 
 
 class Capture:
@@ -30,7 +35,7 @@ def loader(module, skip=None):
                 raise unittest.SkipTest(skip)
             import pytest
             seen = Capture()
-            with tempfile.TemporaryDirectory() as folder, pytest.MonkeyPatch.context() as patch:
+            with tempfile.TemporaryDirectory(**LEFT) as folder, pytest.MonkeyPatch.context() as patch:
                 given = {"tmp_path": Path(folder), "monkeypatch": patch, "capsys": seen}
                 wanted = inspect.signature(test).parameters
                 if "capsys" in wanted:

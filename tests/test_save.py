@@ -1,5 +1,6 @@
 """Kill the index save step at every disk step and reopen the folder, with no model and no graphics card."""
 import atexit
+import itertools
 import json
 import os
 import sys
@@ -109,11 +110,13 @@ class KillTests(unittest.TestCase):
     def test_a_failed_manifest_write_is_retried_before_records_at_close(self):
         s = self.open()
         self.index(s, "a.py", "h1")
-        with mock.patch.object(save.os, "replace", side_effect=[None, None, None, PermissionError("busy")]):
+        with mock.patch.object(save.os, "replace", side_effect=itertools.chain([None] * 3, itertools.repeat(PermissionError("busy")))), \
+                mock.patch("time.sleep"):                    # the write waits for a busy manifest before it gives up
             with self.assertRaises(PermissionError):
                 s._write(1)
         with mock.patch.object(save.os, "replace", side_effect=Killed), self.assertRaises(Killed):
             s.close()
+        s.lock = None                                        # a killed process gives its writer lock up
         self.assertEqual(missing(self.dir), [])
 
     def test_a_failed_manifest_write_is_retried_before_records_in_add_file(self):
@@ -126,7 +129,7 @@ class KillTests(unittest.TestCase):
             if busy[0] and Path(dest).name == "manifest.json":
                 raise PermissionError("busy")
             real(tmp, dest)
-        with mock.patch.object(save.os, "replace", replace):
+        with mock.patch.object(save.os, "replace", replace), mock.patch("time.sleep"):
             with self.assertRaises(PermissionError):
                 s._write(1)
             for i in range(250):                            # the holder carries on; the manifest stays busy

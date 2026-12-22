@@ -4,7 +4,7 @@ The chat that conducts a run opens a lane when it decides to, before the run. Th
 it. A second chat, on another login on the same computer, can enter the lane to confirm findings and compare.
 
   lane.py open ROOT LANE [--model DIR] [--every 60] [--reserve] [--gpu-idle 30] [--note "what the run is"]
-  lane.py changed LANE
+  lane.py changed LANE [--no-refresh]
   lane.py check LANE FINDINGS [--out FILE]
   lane.py compare FILE_A FILE_B
   lane.py close LANE [--page FILE]
@@ -14,6 +14,7 @@ open     counts ROOT into LANE/count-open (how things were; nothing is opened), 
          starts `holder.py keep` on it, detached, then writes LANE/LANE.json. Without the model or its packages the
          lane is still opened, by the count alone ("held": false). A holder that is not live in time is stopped with
          every process it started; "why_not_held" says so, or names the processes it could not confirm stopped.
+         A model value ending in @mean is refused: the holder supports cls pooling only.
 changed  every file added, changed (size or time) and deleted since open, of any kind. LANE is left out.
 check    FINDINGS has one finding a line: path, line, quoted words, separated by tabs. Each is confirmed through the
          holder when it is live (the call `bridge.py confirm` makes), else from the file on disk. A line starting
@@ -29,6 +30,9 @@ Examples:
   python lane.py check "C:/lanes/run-12" findings.tsv --out checked-b.tsv
   python lane.py compare checked-a.tsv checked-b.tsv
   python lane.py close "C:/lanes/run-12"
+On Linux and macOS the command is python3 and the folders are written the POSIX way:
+  python3 lane.py open ~/work/project ~/lanes/run-12 --note "fix the parser, 40 agents"
+  python3 lane.py close ~/lanes/run-12
 
 Every command prints one JSON object. Exit codes: 0 done; 2 bad usage; 3 the lane is in the wrong state (open on an
 open lane, close on a closed one); 4 not a lane; 5 check: at least one finding not confirmed; 6 compare: the two
@@ -154,12 +158,36 @@ def ask_holder(lane, path, payload):
 
 # ---- counting -----------------------------------------------------------------------------------------------------
 
-def lane_prefix(root, lane):
-    """LANE's path relative to ROOT with forward slashes, or None when it is outside ROOT."""
+def same_folder(a, b):
+    """True when two paths name one folder, however each is typed. False when either is not there."""
     try:
-        rel = Path(lane).resolve().relative_to(Path(root).resolve()).as_posix()
-    except ValueError:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def disk_name(folder, name):
+    """`name` as the disk spells it in `folder`: a volume that ignores case takes it typed in any case."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return name
+    if name in names or not os.path.lexists(folder / name):
+        return name
+    return next((n for n in names if same_folder(folder / n, folder / name)), name)
+
+
+def lane_prefix(root, lane):
+    """LANE's path relative to ROOT with forward slashes, or None when it is outside ROOT. ROOT is found by what it
+    is, not by how it is typed, and each name below it is taken as the disk has it, as the walk gives it."""
+    root, lane = Path(root).resolve(), Path(lane).resolve()
+    up = next((p for p in (lane, *lane.parents) if p == root or same_folder(p, root)), None)
+    if up is None:
         return None
+    at = root
+    for part in lane.relative_to(up).parts:
+        at = at / disk_name(at, part)
+    rel = at.relative_to(root).as_posix()
     return rel if rel != "." else ""
 
 
@@ -195,7 +223,8 @@ def drop_lane_rows(folder, prefix):
         if p.is_file():
             keep = [line for line in p.read_text(encoding="utf-8").splitlines(True)
                     if not in_lane(count.decode_path(line.rstrip("\n").split("\t", 3)[-1]), prefix)]
-            p.write_text("".join(keep), encoding="utf-8", newline="\n")
+            with open(p, "w", encoding="utf-8", newline="\n") as fh:      # Path.write_text takes newline only from Python 3.10
+                fh.write("".join(keep))
 
 
 # ---- open ---------------------------------------------------------------------------------------------------------
@@ -205,6 +234,14 @@ def missing(model):
     sys.path.insert(0, str(HERE))
     import meaning_packet as mp                       # its import needs nothing outside the standard library
     return mp.missing_parts(model), str(mp.model_dir(model)[0])
+
+
+def mean_suffix(model):
+    """The raw model value open would use (--model, else meaning_packet's variable) when it ends with @mean, else None."""
+    sys.path.insert(0, str(HERE))
+    import meaning_packet as mp
+    raw = model or os.environ.get(mp.MODEL_ENV) or ""
+    return raw if raw.endswith("@mean") else None
 
 
 def windows_kernel():
@@ -321,6 +358,30 @@ def stop_tree_windows(proc):
                 k.CloseHandle(handle)
 
 
+PROC = "/proc"           # Linux lists its processes here; where there is none (macOS), nothing below changes
+
+
+def proc_stat(pid):
+    """(state, process group) of a process as Linux's /proc gives them, or None when it cannot be read."""
+    try:
+        with open(os.path.join(PROC, str(pid), "stat"), encoding="utf-8", errors="replace") as fh:
+            rest = fh.read().rsplit(")", 1)[1].split()    # the name before the ) may hold spaces and brackets
+        return rest[0], int(rest[2])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def only_zombies(group):
+    """True when every process still in this group has ended and only waits to be collected. A container whose
+    first process collects nothing keeps them for good, and a signal to the group goes on succeeding."""
+    try:
+        names = os.listdir(PROC)
+    except OSError:
+        return False
+    found = [s for s in (proc_stat(n) for n in names if n.isdecimal()) if s and s[1] == group]
+    return bool(found) and all(state == "Z" for state, _ in found)
+
+
 def stop_tree(proc):
     """End `holder.py keep` and everything it started: the holder itself is keep's child, and outlives it otherwise.
     Returns the process ids not confirmed gone, so [] means that all of them have ended."""
@@ -338,6 +399,8 @@ def stop_tree(proc):
         except PermissionError:                       # macOS says this of a group whose last members are ending
             pass
         proc.poll()                                   # collect keep, or its group never empties
+        if only_zombies(proc.pid):                    # all ended; nothing on this machine collects them
+            return []
         if time.monotonic() >= end:
             return [proc.pid]
         time.sleep(0.05)
@@ -355,7 +418,7 @@ def drop_dead_note(lane):
         else:
             try:
                 os.kill(pid, 0)
-                gone = False
+                gone = (proc_stat(pid) or ("",))[0] == "Z"    # ended, and only waits to be collected
             except ProcessLookupError:
                 gone = True
         if gone:
@@ -409,8 +472,12 @@ def cmd_open(a):
     root, lane = Path(a.root), Path(a.lane)
     if not root.is_dir():
         return say({"error": f"ROOT is not a folder: {root}"}, EXIT_USAGE)
-    if root.resolve() == lane.resolve() or a.every < 0 or a.gpu_idle < 0:
+    if root.resolve() == lane.resolve() or same_folder(root, lane) or a.every < 0 or a.gpu_idle < 0:
         return say({"error": "use separate folders and non-negative intervals"}, EXIT_USAGE)
+    raw = mean_suffix(a.model) if lane_prefix(root, lane) is None else None
+    if raw:                                           # only when the holder would be given this model
+        return say({"error": f"the model value ends with the @mean suffix: {raw}. The holder supports cls pooling only; "
+                             "give --model or PREFETCH_MODEL_DIR a folder without @mean"}, EXIT_USAGE)
     lane.mkdir(parents=True, exist_ok=True)
     with opening(lane) as mine:
         if not mine:
@@ -427,7 +494,7 @@ def open_lane(a, root, lane):
         return say({"error": f"this lane is already open (since {old.get('opened')}); close it first", "lane": str(lane)}, EXIT_STATE)
     if live_note(lane).exists():
         return say({"error": "holder notice already exists. Check its status before opening this lane."}, EXIT_STATE)
-    if old and Path(old["root"]).resolve() != root.resolve():
+    if old and Path(old["root"]).resolve() != root.resolve() and not same_folder(old["root"], root):
         return say({"error": "lane belongs to another root. Use a new lane."}, EXIT_STATE)
     prefix = lane_prefix(root, lane)
     t = time.perf_counter()
@@ -478,7 +545,8 @@ def open_lane(a, root, lane):
 # ---- changed ------------------------------------------------------------------------------------------------------
 
 def changes(lane, info, refresh=True):
-    """The lists come from lane's own walk. refresh=False skips the holder's refresh: close stops the holder anyway."""
+    """The lists come from lane's own walk. refresh=False skips the holder's refresh: for
+    close, which stops the holder anyway, and for changed --no-refresh."""
     refresh = ask_holder(lane, "/refresh", {}) if refresh else None
     root = info["root"]
     prefix = lane_prefix(root, lane)
@@ -508,7 +576,7 @@ def cmd_changed(a):
     info = need_lane(a.lane)
     if info is None:
         return EXIT_NO_LANE
-    return say(changes(a.lane, info))
+    return say(changes(a.lane, info, refresh=not a.no_refresh))
 
 
 # ---- check and compare --------------------------------------------------------------------------------------------
@@ -549,6 +617,8 @@ def disk_lines(root, rel, wanted):
         from packet import secret_path
         if secret_path(real.relative_to(base).parts):     # a link, or a spelling Windows reads as another name
             return None, "refused: outside the root, or a secret"
+        if not real.is_file():                        # a named pipe would block the open for ever; a folder has no lines
+            return None, "the file is not on disk"
         need = {n for line in wanted for n in range(line - MARGIN, line + MARGIN + 1)}
         last, got = max(need), {}
         with open(p, encoding="utf-8", errors="replace") as fh:
@@ -559,6 +629,8 @@ def disk_lines(root, rel, wanted):
                     break
     except OSError:
         return None, "the file is not on disk"
+    except (ValueError, RuntimeError):                # a NUL in the path, or a link that loops (Python 3.12 or older)
+        return None, "the path cannot be read"
     return got, None
 
 
@@ -584,7 +656,7 @@ def is_comment(raw):
 
 def read_findings(path):
     rows = []
-    for n, raw in enumerate(Path(path).read_text(encoding="utf-8-sig").splitlines(), 1):
+    for n, raw in enumerate(Path(path).read_text(encoding="utf-8-sig").split("\n"), 1):
         if not raw.strip() or is_comment(raw):
             continue
         parts = raw.split("\t", 2)
@@ -654,7 +726,7 @@ def cmd_check(a):
 def read_rows(path):
     """Keep all quotes at each location. Order and the choice of disk or holder are immaterial."""
     rows = {}
-    for raw in Path(path).read_text(encoding="utf-8-sig").splitlines():
+    for raw in Path(path).read_text(encoding="utf-8-sig").split("\n"):      # as read_findings: a form feed can sit in a quote
         if not raw.strip() or is_comment(raw):
             continue
         p = raw.split("\t")
@@ -737,6 +809,24 @@ def wait_for_keeper(pid, seen=None, wait=5000):
         k.CloseHandle(handle)
 
 
+def started_after(pid, seen):
+    """Linux and macOS: True when process `pid` started after the file `seen` was last written, so it only has the
+    holder's old id. False when that cannot be told. `ps -o etime=` gives the age as [[dd-]hh:]mm:ss."""
+    if not seen:
+        return False
+    try:
+        r = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)], capture_output=True, text=True, env=child_env(),
+                           stdin=subprocess.DEVNULL, timeout=10)
+        days, _, clock = r.stdout.strip().rpartition("-")
+        age = 0
+        for part in clock.split(":"):
+            age = age * 60 + int(part)
+        age += int(days or 0) * 86400
+        return time.time() - age - 1 > os.stat(seen).st_mtime + 2     # a second for ps's grain; FAT keeps even seconds
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def has_ended(pid, seen):
     """True only when this process is known to be gone. Nothing is waited for."""
     if type(pid) is not int or pid <= 0:
@@ -749,7 +839,7 @@ def has_ended(pid, seen):
         return True
     except OSError:
         pass
-    return False
+    return started_after(pid, seen)                   # the id is in use: by the holder, or by a process born later
 
 
 def cmd_close(a):
@@ -781,29 +871,40 @@ def cmd_close(a):
     page += page_list("Added", ch["added"]) + page_list("Changed", ch["changed"]) + page_list("Deleted", ch["deleted"])
     dest = Path(a.page) if a.page else Path(a.lane) / "CLOSE.md"
     try:
-        dest.write_text("\n".join(page), encoding="utf-8", newline="\n")
+        with open(dest, "w", encoding="utf-8", newline="\n") as fh:       # Path.write_text takes newline only from Python 3.10
+            fh.write("\n".join(page))
     except OSError as exc:
         return say({"error": f"the closing page could not be written: {exc}; lane remains open"}, EXIT_FAILED)
     stopped, code, note, keeper = None, EXIT_OK, live_note(a.lane), info.get("holder_pid")
     written = Path(a.lane) / "LANE.json"              # open wrote it while the holder ran
+    silent = False                                    # True when /stop got no answer: the holder may be gone
     if info.get("held") and note.is_file():
-        if ask_holder(a.lane, "/stop", {}) is None and live and has_ended(live.get("pid"), note) and has_ended(keeper, written):
+        silent = ask_holder(a.lane, "/stop", {}) is None
+        if (silent and live and has_ended(live.get("pid"), note) and has_ended(keeper, written)
+                and note.is_file()):                  # looked at again: a holder that removed it on its way out did stop
             return say({"error": "the holder has already ended but left LIVE.json behind; lane remains open. Remove "
                                  f"{note} and close again", "page": str(dest)}, EXIT_FAILED)
         end = time.monotonic() + STOP_WAIT
         while note.is_file() and time.monotonic() < end:
             time.sleep(0.05)
         stopped = not note.is_file() and wait_for_keeper(keeper, written)
-        if not stopped:
+        if stopped is False:
             code = EXIT_FAILED
     elif info.get("held") and os.name == "nt":        # no notice, but an earlier close may have left the process ending
         stopped = wait_for_keeper(keeper, written)
         if stopped is False:
             code = EXIT_FAILED
     if code:
-        return say({"error": "holder has not stopped yet; lane remains open","page":str(dest)}, code)
+        error = "holder has not stopped yet; lane remains open"
+        if silent and note.is_file():                 # a holder that died can leave LIVE.json, and its id to another process
+            error += f". The holder did not answer /stop and {note} may be stale: if no holder is running, remove it and close again"
+        return say({"error": error, "page": str(dest)}, code)
     info.update(state="closed", closed=closed, page=str(dest), holder_stopped=stopped)
-    write_lane(a.lane, info)
+    try:
+        write_lane(a.lane, info)
+    except OSError as exc:                            # the page is written and the holder stopped; only the state is not
+        return say({"error": f"the closed state could not be recorded: LANE.json could not be written: {exc}; lane remains open. "
+                             "Close again", "page": str(dest), "holder_stopped": stopped}, EXIT_FAILED)
     return say({"state": "closed", "page": str(dest), "closed": closed, "counts": ch["counts"], "verdicts": [{"path": r, "first_line": f} for r, f in found],
                 "holder_stopped": stopped, **({"error": f"LIVE.json was still there after {STOP_WAIT} s"} if code else {})}, code)
 
@@ -832,6 +933,9 @@ def main(argv=None):
     o.add_argument("--note", default="", help="what the run is, for the closing page")
     c = sub.add_parser("changed", help="files added, changed and deleted since open")
     c.add_argument("lane")
+    c.add_argument("--no-refresh", action="store_true",
+                   help="do not ask the holder to re-read the changed files first: faster, and the lists are the same, "
+                        "but a search straight after can miss recent edits")
     k = sub.add_parser("check", help="confirm each finding: path, line, quoted words, separated by tabs")
     k.add_argument("lane")
     k.add_argument("findings")

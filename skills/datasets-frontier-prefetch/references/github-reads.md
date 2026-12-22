@@ -9,11 +9,11 @@ Use [prefetch.py](../scripts/prefetch.py) to batch live, read-only GitHub REST r
 - Live reads need network permission and an existing `gh` login. They normally count towards that account's API limits.
 - Read private repositories only when the task covers them and the account already has access.
 - Get the user's approval before changing logins, tokens or permissions.
-- The helper runs `gh` only from an absolute `PATH` entry. It does not search the current folder unless its absolute path appears there.
+- The helper runs `gh` only from a folder that `PATH` lists by its full path. It ignores a `gh` file in the current folder, unless `PATH` lists that folder by its full path.
 
 ## Read a batch
 
-Run commands from the skill folder. In a clone it is `skills/datasets-frontier-prefetch`. On Linux, use `python3` instead of `python`.
+Run commands from the skill folder. In a clone it is `skills/datasets-frontier-prefetch`. On Linux and macOS, use `python3` instead of `python`.
 
 Run the batch directly. It needs no login check or trial read first, because each failed row carries `gh`'s own error.
 
@@ -22,14 +22,18 @@ python -I -B scripts/prefetch.py --jq .name --first-line licenses/mit licenses/a
 ```
 
 - Write repository paths in full, such as `repos/OWNER/REPO/commits/REF`.
-- Never use `{owner}`, `{repo}`, `:owner`, `:repo` or `:branch`. `gh` may fill them from the wrong local repository, so the helper refuses them, and any braces. Write a literal colon there as `%3A`, as in `q=user%3Aowner`.
+- Never use `{owner}`, `{repo}`, `:owner`, `:repo` or `:branch`. `gh` may fill them from the wrong local repository, so the helper refuses these five and any brace. Only a colon right before `owner`, `repo` or `branch` is refused: write it as `%3A`, as in `q=user%3Aowner`. Other colons are fine.
 - Omit the leading slash. The helper refuses full URLs, `..` paths and GraphQL.
 - `--first-line` needs a filter for every endpoint.
 - `--jobs` accepts 1 to 16 and defaults to 8.
 - If `gh` is missing, or every row fails with a login error or HTTP 401, stop and tell the user. Do not ask for a token.
 - `gh auth status` can confirm a login failure. Keep its output private because it can show account details.
 
-For long batches, use a list file, because a huge argument list can pass the Windows command-line limit of about 32,767 characters. Create `reads.txt` in UTF-8, or UTF-16 with a byte order mark, with one endpoint per line. Add a real tab and a filter to override `--jq` for that line.
+For long batches, use a list file, because a huge argument list can pass the Windows command-line limit of about 32,767 characters.
+
+- Create `reads.txt` with one endpoint per line.
+- Save it as UTF-8, or as UTF-16 with a byte order mark.
+- To give one line its own filter, write the endpoint, then a real tab character, then the filter. That filter replaces `--jq` for that line.
 
 ```text
 python -I -B scripts/prefetch.py --jq .name --list-file reads.txt
@@ -64,7 +68,7 @@ python -I -B scripts/prefetch.py --jq '.[] | select(.key == \"mit\") | .name' li
 - `Not requested.` in an `error` means the helper made no call for that row, because the limit was already known to be spent or paused.
 - A secondary rate limit has no reset time that `gh` can show. The helper waits 60 seconds once if that fits, or stops at once.
 - When a rate-limited reply states a Retry-After, the helper follows it, up to 60 seconds of waiting per endpoint. If that wait would reach `--deadline`, the row fails at once with `gh`'s own error.
-- If the reset time cannot be found, the helper retries up to three times, after 2, 4 and 8 seconds, while the wait fits inside `--deadline`. It does not retry other errors, such as HTTP 502.
+- If a primary limit's reset time cannot be found, the helper retries up to three times, after 2, 4 and 8 seconds, while the wait fits inside `--deadline`. It does not retry other errors, such as HTTP 502.
 - `--max-bytes` defaults to 1,000,000 per endpoint, and 0 removes the cap. It checks output after filtering and joins all pages, so it does not limit download traffic.
 - Each `gh` call stops after 90 seconds, except a `--paginate` call, which only `--deadline` stops.
 - `--deadline` stops the batch after 110 seconds by default. Keep it below your shell tool's timeout.
@@ -77,11 +81,11 @@ Check `$LASTEXITCODE` in PowerShell or `$?` in bash straight after the command.
 - Exit 0 means every row succeeded.
 - Exit 1 usually means at least one row failed. Read each row's `error` and keep the good rows.
 - Exit 2 means the helper rejected the input or could not find `gh`. It sent no requests.
-- Row exit 124 means a timeout. If the error names `--deadline`, retry only the unfinished rows.
-- If it says 90 seconds, narrow that query, for example with `state`, `since` or a filter.
+- Row exit 124 is a row's own exit code, not the command's. It means that row timed out. If its `error` names `--deadline`, retry only the unfinished rows.
+- If a timeout `error` says 90 seconds, narrow that row's query, for example with `state`, `since` or a filter.
 - If the error names a reset time, run the failed rows again after it. Do not retry sooner.
 - HTTP 404 can mean a missing item or no access.
-- An oversized response fails with its size in `bytes`. Narrow the filter or page size first.
+- An oversized response fails with its size in `bytes`. Narrow the filter first. Without `--paginate`, a smaller `per_page` also helps. With `--paginate`, the cap counts all pages together, so raise `--max-bytes` instead.
 - HTML or invalid JSON fails the row. Check for a proxy or a non-JSON endpoint. Text from a `--jq` filter may start like HTML and is kept.
 - A `note` marks empty output, and a `warning` marks replaced bytes. Check both, even when `ok` is true.
 - Match returned IDs to your request before relying on them.
