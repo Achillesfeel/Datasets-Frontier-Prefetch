@@ -69,9 +69,11 @@ def decode_path(field):
     return json.loads(field[2:]) if field.startswith('./"') else field
 
 
-def walk(root, *, skipped=None):
-    """Every file under root: (relative path, size, modified time, secret?). Opens nothing, follows no link."""
+def walk(root, *, skipped=None, prune=None):
+    """Every file under root: (relative path, size, modified time, secret?). Opens nothing, follows no link.
+    A folder whose name is in prune (exact match) is not entered; without prune every folder is walked."""
     out, stack, secret_dirs = [], [("", False)], code_packet.SECRET_FOLDERS
+    prune = prune or ()
     if skipped is None:
         skipped = Counter()
     while stack:
@@ -91,6 +93,8 @@ def walk(root, *, skipped=None):
                     continue
                 r = f"{rel}/{e.name}" if rel else e.name
                 if e.is_dir(follow_symlinks=False):
+                    if e.name in prune:
+                        continue
                     stack.append((r, hidden or e.name.lower() in secret_dirs))
                 elif e.is_file(follow_symlinks=False):
                     st = e.stat(follow_symlinks=False)

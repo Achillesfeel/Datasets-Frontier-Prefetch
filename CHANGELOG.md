@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.10.0
+
+- Number packet lines as git does: a form feed, `\x1c` to `\x1e`, `\x85`, U+2028 or U+2029 inside a line no longer shifts later line numbers. Packets, the grouped check and the live index now agree. A file that ends lines with a lone CR is one line.
+- A report that matches no keyword in the project gets a `no_match` row and no packet, with or without `--code-first`. It used to get an ordinary packet of unrelated code.
+- Fill a packet's left-over space with later ranked chunks that fit. On 24 fixed questions the target line was present in 13, 19 and 22 packets at 4,000, 8,000 and 24,000 bytes, against 12, 18 and 22.
+- `questions.py check` gives `non_code_citation` and exit 1 when a quote is a test, manual, comment or docstring line. `#` counts as a comment only in hash-comment languages. A decisive line over 240 characters can be checked.
+- The live index: `/refresh` waits for a running refresh and then runs its own; a failing tick no longer kills the keeper threads, and status shows `keeper_error` and `last_refresh_age_seconds`; a second re-index of one file adds no duplicate rows; refresh skips `.git`, `node_modules` and the other skipped folders instead of walking them; `lane.py close` no longer re-embeds before stopping.
+- `prefetch.py` refuses `{owner}`-style placeholders before `gh` runs, and its default overall deadline is 110 seconds so it ends inside a 120 second tool limit.
+- `lane.py open` that gives up on the holder, or is interrupted, now stops the holder itself and not only its `keep` parent. `why_not_held` says it was stopped only when every process is confirmed gone, and names any that is not.
+- A kill while the index is being saved no longer leaves a file marked done without its vectors (P2-7): `manifest.json` is written before `files.jsonl`. Loading an index already damaged this way drops those records so the files are indexed again, and a leftover shard file no longer blocks a reserved holder from saving.
+- After a failed manifest write, the save step writes the manifest again before the next batch of file records. A batch of 200 could reach `files.jsonl` before its shard was listed, and those files were then indexed again.
+- Meaning packets show each source line once without `--code-first` too. Overlapping chunks used to repeat their 10 shared lines, and the freed space now goes to later ranked chunks, from the local ranking and from `--live-index` alike.
+- When a GitHub rate limit is spent, `prefetch.py` asks `gh` for the reset time and shares the answer across workers. After three lookups that fail or show nothing spent, it stops asking. It waits only if the reset fits inside `--deadline`. Otherwise it stops at once, names the reset time in UTC and marks rows still queued `Not requested.` It used to sleep 2, 4 and 8 seconds on every read. A secondary limit waits 60 seconds once if that fits. A spent search limit does not stop ordinary reads.
+- `meaning_packet.py` no longer embeds the project for a report that cannot get a packet (empty, protected output or too long). New opt-in `--vector-cache DIR` keeps vectors between one-off runs and embeds only new, changed or moved chunks. An empty `DIR`, or one inside the project, is refused with exit 2. In a measured second run it embedded 2 texts in place of 372 and wrote identical packets.
+- A small reindex no longer copies the whole vector matrix while holding the lock: the array keeps spare rows and grows outside the lock. Sixteen small trailing shards are merged into one, so repeated small reindexes stop piling up shard files. The new shards and the manifest are flushed to the disk before the old files are removed.
+- `prefetch.py --paginate` without `--jq` returns object pages, such as `actions/runs`, as a list of pages even when there is only one. One page used to come back as a bare object.
+- The GitHub guide runs a batch directly. The separate login check and two trial reads before it are gone.
+- The full guide's GitHub example reads pull request states, and points to local Git for commit metadata already in a clone.
+
 ## 1.9.2
 
 - Check quotes against the file on disk even when an edit keeps its size and timestamp. Search still uses the index.

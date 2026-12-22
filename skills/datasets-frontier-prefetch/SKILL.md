@@ -21,7 +21,7 @@ Why: a tool-using chat pays for its whole context again on every turn, so a job 
 - Open a reusable RAM index with `lane.py open`. Use it only when `lane.py status` shows `held` and `live` true. With `held` false the lane has a count only. Add `--live-index LANE/index` to the meaning command for repeat searches. Finish a lane with `lane.py close`. See [live directory](references/live-directory.md).
 - Use `bridge.py confirm` to re-read the cited file on disk. The search index can miss edits preserving both size and modified time. Restart older holders before relying on fresh confirmations.
 - Use [local Git](references/local-git.md) for commit subjects in a clone.
-- Batch three or more [GitHub reads](references/github-reads.md) with `prefetch.py`. Stop if `gh auth status` fails.
+- Batch three or more [GitHub reads](references/github-reads.md) with `prefetch.py`. Run the batch directly, and stop if every row fails with a login error.
 
 ## Run
 

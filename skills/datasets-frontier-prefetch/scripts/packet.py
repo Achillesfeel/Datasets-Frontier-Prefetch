@@ -219,10 +219,16 @@ def read_lines(p):
         text, bad = data.decode("utf-8"), False
     except UnicodeDecodeError:
         text, bad = data.decode("utf-8", errors="replace"), True
-    out = text.removeprefix("\ufeff").split("\n")
+    return text_lines(text.removeprefix("\ufeff")), None, bad
+
+
+def text_lines(text):
+    """A file's lines as git and editors number them: split at LF only, with each trailing CR dropped.
+    str.splitlines() also splits at form feeds, \\x1c to \\x1e, \\x85, U+2028 and U+2029, so its numbers drift."""
+    out = text.split("\n")
     if out and out[-1] == "":
         out.pop()
-    return [line.rstrip("\r") for line in out], None, bad
+    return [line.rstrip("\r") for line in out]
 
 
 def merge(ranges):

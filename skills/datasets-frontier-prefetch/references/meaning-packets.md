@@ -33,6 +33,7 @@ python -I -B scripts/meaning_packet.py --keywords-only --code-first --root PROJE
 
 - Use `--code-first` for implementation questions only. It skips common tests, prose and configuration files.
 - Leave it off when you want docs, settings or tests.
+- A packet shows each source line once, with or without `--code-first`.
 - Use a new output folder each time. A failed row can leave an older packet in place.
 
 ## Handle a failed row
@@ -43,6 +44,7 @@ Exit 1 means at least one report failed. The other packets still exist. Read `er
 |---|---|
 | Report is empty | Write the question |
 | No matching implementation keywords | Add a symbol name or drop `--code-first` |
+| No matching keywords in the project (`"no_match": true`) | Add a symbol name or a word from the code |
 | No implementation files | Check `--root` or drop `--code-first` |
 | Report and code do not fit | Shorten the report or raise `--max-bytes` |
 | Exists and is not a meaning packet | Choose a new output folder |
@@ -97,6 +99,16 @@ python -I -B scripts/meaning_packet.py --root PROJECT --report REPORTS/one.md --
 
 Use `--model-dir` for a specific model. Otherwise the script tries `PREFETCH_MODEL_DIR`, then model folders under `~/.cache/prefetch` and the search roots in `PREFETCH_MODEL_PLACES`. Separate search roots as you would for PATH. It can use BGE small and Jina code together. Check the probe’s `will_use` field. A held lane uses its own single model.
 
+### Reuse vectors between runs
+
+Every one-off run embeds the whole project once per model. Add `--vector-cache DIR` when you will run the same project again, such as a trial report and then the full batch.
+
+- `DIR` gets one file per model with vectors and digests, no project text or paths. Vectors can still hint at the code, so keep `DIR` as private as the project. Delete it at any time.
+- Each row gains `vectors`, with the numbers `embedded` and `reused`.
+- An unchanged project gets the same vectors back, so the ranking is the same. After an edit, a graphics card may round new vectors differently in the last digits, which could swap two chunks that are almost tied. The text in a packet always comes from the files on disk.
+- Another model, device, `--batch` or runtime version starts its own file.
+- It is refused with `--keywords-only` and `--live-index`, when `DIR` is empty, and when `DIR` is inside `--root`, where the vectors could be committed.
+
 ### What ranking found
 
 One measured example: 54 real bugs, the reports stripped of every file name, 24,000-byte packets, a laptop with an 8 GB card.
@@ -113,7 +125,8 @@ Readers almost never guessed: 2 wrong answers in 270. When the code was not in t
 
 ## Choose one-off or live
 
-- **One-off** is the normal behaviour. Each run reads the project, embeds it if a model is ready, and stores no project index. With `--keywords-only` it loads no model.
+- **One-off** is the normal behaviour. Each run reads the project, embeds it if a model is ready, and stores no project index. With `--keywords-only` it loads no model. If no report can get a packet, it embeds nothing.
+- **One-off, repeated** adds `--vector-cache DIR`, with `DIR` outside the project. The first run embeds everything and later runs embed only new, changed or moved chunks. See [Reuse vectors between runs](#reuse-vectors-between-runs).
 - **Live** uses `--live-index LANE/index` to ask a running holder. The holder refreshes once per command and uses its own model. Updated clients send up to 16 reports per request when the holder supports batching. Older holders receive individual requests. The refresh compares size and modified time, so see the [limits](live-directory.md#limits) for an edit that keeps both.
 
 ~~~bash
@@ -121,7 +134,7 @@ python -I -B scripts/meaning_packet.py --live-index LANE/index --root PROJECT --
 ~~~
 
 - Leave out `--keywords-only`, `--model-dir`, `--device` and `--batch`.
-- The script exits 2 if the holder is not live, belongs to another root or is already refreshing. It never falls back to a one-off run.
+- The script exits 2 if the holder is not live, belongs to another root or is still refreshing after the holder's 240-second wait. It never falls back to a one-off run.
 - Read [live directory](live-directory.md) before you start or repair a holder.
 
 ## Grouped questions
@@ -147,6 +160,7 @@ python -I -B scripts/questions.py check PACKETS JOB --root PROJECT > checked.jso
 - `quote_checked` means the quote matches the packet and the current file. You still judge the conclusion.
 - `needs_context` means the packet lacked the answer. Exit 0 can include these rows.
 - `invalid` causes exit 1. Causes include a failed launch, malformed reply, changed packet or false quote.
+- `non_code_citation` causes exit 1. The quote matches, but it cites a test, manual, comment or docstring, not implementation code.
 - Exit 2 means the check could not run, often because launch results are missing.
 
 Prepare one second pass if any rows say `needs_context`.

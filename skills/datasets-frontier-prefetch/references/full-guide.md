@@ -76,10 +76,12 @@ The [exclusions](packets.md#secrets) cover names such as `.env`, `*.pem`, `*.key
 ## GitHub reads
 
 ```bash
-python -I -B "scripts/prefetch.py" --jq .commit.message --first-line "repos/OWNER/REPO/commits/REF1" "repos/OWNER/REPO/commits/REF2"
+python -I -B "scripts/prefetch.py" --jq .state "repos/OWNER/REPO/pulls/NUMBER1" "repos/OWNER/REPO/pulls/NUMBER2"
 ```
 
-It runs `gh api` GET requests in parallel through the existing `gh` login, retries rate limits, pages with `--paginate`, caps response size, stops at a deadline, and returns results in input order by default. With `--jsonl`, rows arrive as they finish. Each failed request has its own row.
+For commit metadata already in a clone, use [local Git](local-git.md) instead.
 
-- Check the login first with `gh auth status`. If gh is missing or not logged in, stop and tell the user.
+It runs `gh api` GET requests in parallel through the existing `gh` login, waits for a spent rate limit only when the reset fits the deadline, pages with `--paginate`, caps response size, stops at a deadline, and returns results in input order by default. With `--jsonl`, rows arrive as they finish. Each failed request has its own row.
+
+- Run the batch directly. See [GitHub reads](github-reads.md#read-a-batch) for what to do when `gh` is missing or logged out.
 - Write the full `owner/repo` in every endpoint, and check each row before depending on it.

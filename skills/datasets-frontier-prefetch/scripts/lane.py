@@ -12,7 +12,8 @@ it. A second chat, on another login on the same computer, can enter the lane to 
 
 open     counts ROOT into LANE/count-open (how things were; nothing is opened), builds the index in LANE/index and
          starts `holder.py keep` on it, detached, then writes LANE/LANE.json. Without the model or its packages the
-         lane is still opened, by the count alone ("held": false).
+         lane is still opened, by the count alone ("held": false). A holder that is not live in time is stopped with
+         every process it started; "why_not_held" says so, or names the processes it could not confirm stopped.
 changed  every file added, changed (size or time) and deleted since open, of any kind. LANE is left out.
 check    FINDINGS has one finding a line: path, line, quoted words, separated by tabs. Each is confirmed through the
          holder when it is live (the call `bridge.py confirm` makes), else from the file on disk.
@@ -49,6 +50,7 @@ EXIT_OK, EXIT_USAGE, EXIT_STATE, EXIT_NO_LANE, EXIT_NOT_CONFIRMED, EXIT_DIFFER, 
 PAGE_LIST = 200          # each list on the closing page is cut here, with a count of the rest
 LIVE_WAIT = 300          # seconds open waits for the holder's LIVE.json
 STOP_WAIT = 60           # seconds close waits for LIVE.json to go
+KILL_WAIT = 10           # seconds a failed open waits for the processes it ends to be gone
 MARGIN = 3               # lines either side a quote may sit on, as the holder's confirm allows
 
 
@@ -153,6 +155,148 @@ def missing(model):
     return mp.missing_parts(model), str(mp.model_dir(model)[0])
 
 
+def windows_kernel():
+    """kernel32 with the calls stop_tree needs, and the record its process list is read into."""
+    import ctypes
+    from ctypes import wintypes as w
+
+    class Entry(ctypes.Structure):                    # PROCESSENTRY32W
+        _fields_ = [("size", w.DWORD), ("usage", w.DWORD), ("pid", w.DWORD), ("heap", ctypes.c_size_t), ("module", w.DWORD),
+                    ("threads", w.DWORD), ("parent", w.DWORD), ("priority", w.LONG), ("flags", w.DWORD), ("exe", w.WCHAR * 260)]
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    for name, result, args in (("CreateToolhelp32Snapshot", w.HANDLE, [w.DWORD, w.DWORD]),
+                               ("Process32FirstW", w.BOOL, [w.HANDLE, ctypes.POINTER(Entry)]),
+                               ("Process32NextW", w.BOOL, [w.HANDLE, ctypes.POINTER(Entry)]),
+                               ("OpenProcess", w.HANDLE, [w.DWORD, w.BOOL, w.DWORD]),
+                               ("GetProcessTimes", w.BOOL, [w.HANDLE] + [ctypes.POINTER(w.FILETIME)] * 4),
+                               ("TerminateProcess", w.BOOL, [w.HANDLE, w.UINT]),
+                               ("WaitForSingleObject", w.DWORD, [w.HANDLE, w.DWORD]),
+                               ("CloseHandle", w.BOOL, [w.HANDLE])):
+        call = getattr(k, name)
+        call.restype, call.argtypes = result, args
+    return k, Entry
+
+
+def stop_tree_windows(proc):
+    """Windows keeps no process groups to end, so follow the parent ids. The list is read before anything is ended,
+    because a venv's python.exe is a launcher that takes its own child with it and so cuts the chain. It is read again
+    until a pass finds nothing new and nothing alive. Every process found is held open, so its id cannot be reused."""
+    import ctypes
+    from ctypes import wintypes as w
+    k, Entry = windows_kernel()
+
+    def born(handle):
+        t = [w.FILETIME() for _ in range(4)]
+        ok = k.GetProcessTimes(handle, *(ctypes.byref(x) for x in t))
+        return (t[0].dwHighDateTime << 32) + t[0].dwLowDateTime if ok else None
+
+    def parents():
+        """[(process id, parent id)] of every process, or None when Windows does not give the list."""
+        snap = k.CreateToolhelp32Snapshot(2, 0)       # TH32CS_SNAPPROCESS
+        if snap in (None, ctypes.c_void_p(-1).value):
+            return None
+        try:
+            e, rows = Entry(size=ctypes.sizeof(Entry)), []
+            more = k.Process32FirstW(snap, ctypes.byref(e))
+            while more:
+                rows.append((e.pid, e.parent))
+                more = k.Process32NextW(snap, ctypes.byref(e))
+            return rows or None
+        finally:
+            k.CloseHandle(snap)
+
+    def grab(pid):
+        return k.OpenProcess(0x00101001, False, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION | TERMINATE
+
+    def alive():
+        return [pid for pid, (handle, _) in tree.items() if handle and k.WaitForSingleObject(handle, 0) != 0]
+    tree, refused = {}, set()                         # process id: (handle, when it started)
+    end = time.monotonic() + KILL_WAIT
+    try:
+        handle = grab(proc.pid)                       # proc still holds the process, so this id is the right one
+        tree[proc.pid] = (handle, born(handle) if handle else None)
+        if tree[proc.pid][1] is None:                 # without its start time, a reused id could pass for its child
+            proc.kill()
+            return [proc.pid]
+        while True:
+            left, rows, new = alive(), parents(), False
+            refused.clear()                           # one that was only on its way out is gone by the next pass
+            again = rows is not None
+            while again:                              # children of children, in whatever order the list gives them
+                again = False
+                for pid, parent in rows:
+                    if parent not in tree or pid in tree or pid in refused:
+                        continue
+                    handle = grab(pid)
+                    if not handle:
+                        if ctypes.get_last_error() != 87:      # 87: it has already ended
+                            refused.add(pid)
+                            continue
+                        tree[pid], again = (None, tree[parent][1]), True
+                        continue
+                    started = born(handle)
+                    if started is None or started < tree[parent][1]:    # older than its parent: a reused id, not ours
+                        k.CloseHandle(handle)
+                        if started is None:
+                            refused.add(pid)
+                        continue
+                    tree[pid], again, new = (handle, started), True, True
+            if rows is not None and not new and not left and not refused:
+                return []
+            if time.monotonic() >= end:
+                return sorted({*alive(), *refused}) or [proc.pid]
+            for pid in alive():
+                k.TerminateProcess(tree[pid][0], 1)
+            time.sleep(0.05)
+    finally:
+        for handle, _ in tree.values():
+            if handle:
+                k.CloseHandle(handle)
+
+
+def stop_tree(proc):
+    """End `holder.py keep` and everything it started: the holder itself is keep's child, and outlives it otherwise.
+    Returns the process ids not confirmed gone, so [] means that all of them have ended."""
+    if os.name == "nt":
+        left = stop_tree_windows(proc)
+        proc.poll()
+        return left
+    import signal
+    end = time.monotonic() + KILL_WAIT
+    while True:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)       # keep leads its own session, so this is its group and no other
+        except ProcessLookupError:
+            return []
+        except PermissionError:                       # macOS says this of a group whose last members are ending
+            pass
+        proc.poll()                                   # collect keep, or its group never empties
+        if time.monotonic() >= end:
+            return [proc.pid]
+        time.sleep(0.05)
+
+
+def drop_dead_note(lane):
+    """Remove the LIVE.json a stopped holder wrote on its way out: it would refuse the next open. One whose process
+    still runs stays."""
+    try:
+        pid = json.loads(live_note(lane).read_text(encoding="utf-8")).get("pid")
+        if type(pid) is not int or pid <= 0:
+            return
+        if os.name == "nt":
+            gone = wait_for_keeper(pid)
+        else:
+            try:
+                os.kill(pid, 0)
+                gone = False
+            except ProcessLookupError:
+                gone = True
+        if gone:
+            live_note(lane).unlink(missing_ok=True)
+    except (OSError, ValueError, AttributeError):
+        return
+
+
 def start_holder(root, lane, model, every, reserve=False, gpu_idle=30):
     """Start `holder.py keep` detached, so it outlives this command. Returns (pid, None) once LIVE.json is there,
     or (None, why)."""
@@ -173,14 +317,25 @@ def start_holder(root, lane, model, every, reserve=False, gpu_idle=30):
         proc = subprocess.Popen(cmd, start_new_session=True, **kw)
     log.close()
     end = time.monotonic() + LIVE_WAIT
-    while time.monotonic() < end:
-        if live_note(lane).is_file():
-            return proc.pid, None
-        if proc.poll() is not None:
-            return None, f"holder.py keep ended with code {proc.returncode}; see holder.log in the lane"
-        time.sleep(0.5)
-    proc.kill()
-    return None, f"no LIVE.json after {LIVE_WAIT} s; the holder was stopped; see holder.log in the lane"
+    try:
+        while True:
+            late = time.monotonic() >= end            # read before the look, so a holder live at the last moment is kept
+            if live_note(lane).is_file():
+                return proc.pid, None
+            if proc.poll() is not None or late:
+                break
+            time.sleep(0.5)
+    except BaseException:                             # Ctrl+C: no LANE.json will name this holder, so nothing would stop it
+        stop_tree(proc)
+        drop_dead_note(lane)
+        raise
+    code = proc.returncode
+    left = stop_tree(proc)
+    drop_dead_note(lane)
+    unsure = f"the holder is not confirmed stopped, check process {', '.join(map(str, left))}" if left else ""
+    if code is not None:
+        return None, f"holder.py keep ended with code {code}; " + (f"{unsure}; " if left else "") + "see holder.log in the lane"
+    return None, f"no LIVE.json after {LIVE_WAIT} s; {unsure or 'the holder was stopped'}; see holder.log in the lane"
 
 
 def cmd_open(a):
@@ -235,8 +390,9 @@ def cmd_open(a):
 
 # ---- changed ------------------------------------------------------------------------------------------------------
 
-def changes(lane, info):
-    refresh = ask_holder(lane, "/refresh", {})
+def changes(lane, info, refresh=True):
+    """The lists come from lane's own walk. refresh=False skips the holder's refresh: close stops the holder anyway."""
+    refresh = ask_holder(lane, "/refresh", {}) if refresh else None
     root = info["root"]
     prefix = lane_prefix(root, lane)
     before = load_snapshot(lane)
@@ -444,7 +600,7 @@ def cmd_close(a):
         return EXIT_NO_LANE
     if info.get("state") != "open":
         return say({"error": f"this lane is not open (state {info.get('state')}, closed {info.get('closed')})"}, EXIT_STATE)
-    ch = changes(a.lane, info)
+    ch = changes(a.lane, info, refresh=False)
     closed = now()
     found = verdicts(info["root"], ch["added"] + ch["changed"])
     page = [f"# Lane closed: {info.get('note') or '(no note)'}", "",

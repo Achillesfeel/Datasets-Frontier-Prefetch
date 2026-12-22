@@ -95,7 +95,7 @@ def build(root, files, out, max_bytes):
             if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", text):
                 raise ValueError(f"binary or control characters in {name}")
             body.extend(f"### {name}\n".encode())
-            for i, line in enumerate(text.splitlines(), 1):
+            for i, line in enumerate(packet.text_lines(text), 1):
                 body.extend(f"{i:5}  {line}\n".encode())
                 if len(body) > max_bytes:
                     break

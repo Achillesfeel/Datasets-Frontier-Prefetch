@@ -38,6 +38,19 @@ TABLE_CHUNKS = 10_000                     # most chunks one keyword table may co
 TABLE_CHARS = 8_000_000                   # and most text, paths included
 TERM_CHARS = 8_000_000                    # most text the word counts kept for ask and for larger corpora may cover
 BATCH_SECONDS = 2.0                      # a batch starts no further report after this long
+SPARE_ROWS, SPARE_SHARE = 1024, 8        # spare rows in the vector array: this many, or one for every 8 held if that is more
+REFRESH_WAIT = 240.0                     # longest a /refresh waits for a running refresh before it gives up
+
+
+def replace_file(tmp, dest, tries=20, pause=0.05):
+    """os.replace, tried again for about a second: on Windows a reader holding dest open makes it fail for a moment."""
+    for n in range(tries):
+        try:
+            return os.replace(tmp, dest)
+        except PermissionError:
+            if n == tries - 1:
+                raise
+            time.sleep(pause)
 
 
 def body_of(text):
@@ -45,14 +58,21 @@ def body_of(text):
 
 
 class Held:
+    store = None                          # the array self.vec is the filled part of; None until spare rows are needed
+
     def __init__(self, root, index, model, count_index=None):
         t = time.perf_counter()
         self.root, self.dir = count.bind_root(root, index, create=False), Path(index)
         self.lock = threading.RLock()
         self.saver = save.Saver(self.dir, Path(model).name, json.loads((self.dir / "manifest.json").read_text(encoding="utf-8"))["max_tokens"])
         m = self.saver.manifest
-        self.vec = (np.vstack([np.load(self.dir / f"vectors-{n:05d}.npy") for n in m["shards"]]).astype(np.float32)
-                    if m["shards"] else None)
+        self.vec = None
+        if m["shards"]:
+            parts = [np.load(self.dir / f"vectors-{n:05d}.npy") for n in m["shards"]]
+            rows = sum(len(p) for p in parts)
+            self.store = self._array(rows, parts[0].shape[-1])
+            self.vec = np.concatenate(parts, out=self.store[:rows])
+            del parts
         self.hashes = [h for n in m["shards"] for h in (self.dir / f"hashes-{n:05d}.txt").read_text(encoding="ascii").split()]
         self.texts = [x for n in m["shards"] for x in json.loads((self.dir / f"texts-{n:05d}.json").read_text(encoding="utf-8"))]
         self.row = {h: i for i, h in enumerate(self.hashes)}
@@ -82,7 +102,9 @@ class Held:
         if self.vec is None:
             self.vec = np.empty((0, warm.shape[1]), dtype=np.float32)
         self.load_seconds = time.perf_counter() - t
-        self.asked, self.refreshing, self.last_refresh = 0, False, None
+        self.asked, self.refreshing, self.last_refresh, self.refreshed_at = 0, False, None, None
+        self.refresh_lock = threading.Lock()               # one refresh at a time; a caller that meets one waits for it
+        self.keeper_error = self.card_keeper_error = None  # the last error each keeper thread survived, with its time
 
     def _load_files(self):
         with open(self.dir / "files.jsonl", encoding="utf-8") as fh:
@@ -150,6 +172,32 @@ class Held:
     def ram_mb(self):
         return (self.vec.nbytes + sum(len(x) for x in self.texts)) / 1e6
 
+    # ---- the vector array -------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _array(rows, width):
+        """An array for this many rows and some spare. The spare part takes no RAM until it is written."""
+        return np.empty((rows + max(SPARE_ROWS, rows // SPARE_SHARE), width), dtype=np.float32)
+
+    def _fits(self, more):
+        return self.store is not None and self.vec.base is self.store and len(self.vec) + more <= len(self.store)
+
+    def _make_room(self, more):
+        """See that `more` rows fit. The matrix is copied without the lock, so questions go on: filled rows never
+        change, and only rows another re-index added meanwhile are copied under it."""
+        with self.lock:
+            if self._fits(more):
+                return
+            old = self.vec
+        n = len(old)
+        store = self._array(n + more, old.shape[1])
+        store[:n] = old
+        with self.lock:
+            rows = len(self.vec)
+            if not self._fits(more) and rows <= len(store):
+                store[n:rows] = self.vec[n:]
+                self.store, self.vec = store, store[:rows]
+
     # ---- keeping current --------------------------------------------------------------------------------------
 
     def _reindex(self, rels):
@@ -169,14 +217,26 @@ class Held:
             records.append({"p": rel, "s": st.st_size, "m": st.st_mtime_ns, "c": [[c[0], c[1], c[3]] for c in cs]})
         if new_h:
             vec = self.embed(new_t)
-            with self.lock:
-                self.small = {}
-                self.saver.add(new_h, vec, new_t)
-                self.vec = np.vstack([self.vec, vec.astype(np.float32)])
-                for h, x in zip(new_h, new_t):
-                    self.row[h] = len(self.hashes)
-                    self.hashes.append(h)
-                    self.texts.append(x)
+            stored = False
+            while not stored:
+                self._make_room(len(new_h))
+                with self.lock:
+                    if not self._fits(len(new_h)):                             # another re-index took the room
+                        continue
+                    stored = True
+                    keep = [j for j, h in enumerate(new_h) if h not in self.row]   # another re-index may have added some
+                    if len(keep) < len(new_h):                                     # while this one was embedding
+                        new_h, new_t, vec = [new_h[j] for j in keep], [new_t[j] for j in keep], vec[keep]
+                    if new_h:
+                        self.small = {}
+                        self.saver.add(new_h, vec, new_t)
+                        rows = len(self.vec)
+                        self.store[rows:rows + len(new_h)] = vec
+                        self.vec = self.store[:rows + len(new_h)]
+                        for h, x in zip(new_h, new_t):
+                            self.row[h] = len(self.hashes)
+                            self.hashes.append(h)
+                            self.texts.append(x)
         with self.lock:                                    # one writer at a time: a refresh and a question cannot race for a shard
             for r in records:
                 self._set_file(r)
@@ -185,15 +245,19 @@ class Held:
                 self.saver._write(len(self.saver.rows))    # changes go to the SSD copy at once, not at the next full shard
         return len(new_h)
 
-    def refresh(self):
-        """Walk the tree (nothing opened), fold in what changed, drop what was deleted."""
-        if self.refreshing:
+    def refresh(self, wait=True):
+        """Walk the tree (nothing opened), fold in what changed, drop what was deleted.
+        A caller that meets a running refresh waits for it (up to REFRESH_WAIT), then runs its own, because edits may
+        postdate the running one: the answer always means 'folded in as of now'. With wait=False it returns at once."""
+        t0 = time.perf_counter()
+        waited = not self.refresh_lock.acquire(blocking=False)
+        if waited and (not wait or not self.refresh_lock.acquire(timeout=REFRESH_WAIT)):
             return {"already_refreshing": True}
         self.refreshing = True
         t = time.perf_counter()
         try:
             seen, changed = set(), []
-            for rel, size, mtime, secret in count.walk(str(self.root)):
+            for rel, size, mtime, secret in count.walk(str(self.root), prune=mp.folder_packet.packet.SKIP_FOLDERS):
                 if secret or Path(rel).suffix.lower() not in mp.CODE or size > mp.MAX_FILE_BYTES or size == 0:
                     continue
                 if any(part in mp.folder_packet.packet.SKIP_FOLDERS for part in rel.split("/")[:-1]):
@@ -208,10 +272,14 @@ class Held:
                 for rel in gone:
                     self._set_file({"p": rel, "deleted": True})
             new = self._reindex(changed) if changed else 0
-            self.last_refresh = time.strftime("%Y-%m-%d %H:%M:%S")
-            return {"changed_files": len(changed), "deleted_files": len(gone), "new_chunks": new, "seconds": round(time.perf_counter() - t, 1)}
+            self.last_refresh, self.refreshed_at = time.strftime("%Y-%m-%d %H:%M:%S"), time.monotonic()
+            out = {"changed_files": len(changed), "deleted_files": len(gone), "new_chunks": new, "seconds": round(time.perf_counter() - t, 1)}
+            if waited:
+                out["waited_seconds"] = round(t - t0, 1)
+            return out
         finally:
             self.refreshing = False
+            self.refresh_lock.release()
 
     def readable(self, rel):
         """May the holder read this path? Only what a refresh would index: inside the root, no secret name or folder,
@@ -260,7 +328,7 @@ class Held:
         for a, b, h in r["c"]:
             if b < first or a > last:
                 continue
-            for k, s in enumerate(body_of(self.texts[self.row[h]]).splitlines()):
+            for k, s in enumerate(body_of(self.texts[self.row[h]]).split("\n")):
                 if first <= a + k <= last:
                     got[a + k] = s
         return {"found": True, "path": rel, "note": note, "lines": [[n, got[n]] for n in sorted(got)]}
@@ -288,7 +356,7 @@ class Held:
         else:
             note = "the file had changed; it was re-read just now"
         return {"found": True, "path": rel, "note": note,
-                "lines": [[n, s] for n, s in enumerate(text.splitlines(), 1) if first <= n <= last]}
+                "lines": [[n, s] for n, s in enumerate(mp.code_packet.text_lines(text), 1) if first <= n <= last]}
 
     def confirm(self, rel, line, quote, margin=3):
         """Is this text really at this place? The check an agent runs on one finding instead of trusting a summary."""
@@ -318,7 +386,7 @@ class Held:
             seen.add((rel, n))
             total += len(places)
             if len(hits) < limit:
-                hits.append({"path": rel, "line": n, "text": body.splitlines()[n - a][:240], "identical_places": len(places)})
+                hits.append({"path": rel, "line": n, "text": body.split("\n")[n - a][:240], "identical_places": len(places)})
         return {"places_in_all": total, "shown": hits}
 
     def ask(self, report, limit):
@@ -340,7 +408,7 @@ class Held:
                 continue
             rel, a, b = places[0]
             more = f"   (identical in {len(places) - 1} other places)" if len(places) > 1 else ""
-            block = f"\n### {rel} lines {a}-{b}{more}\n" + "\n".join(f"{a + k:5}  {mp.code_packet.clip(s)}" for k, s in enumerate(body_of(self.texts[i]).splitlines())) + "\n"
+            block = f"\n### {rel} lines {a}-{b}{more}\n" + "\n".join(f"{a + k:5}  {mp.code_packet.clip(s)}" for k, s in enumerate(body_of(self.texts[i]).split("\n"))) + "\n"
             if len(text.encode("utf-8")) + len(block.encode("utf-8")) > limit:
                 break
             text += block
@@ -421,10 +489,13 @@ class Held:
             chosen = (found[i] for i in mp.fuse(kw.order(report), meaning))
         if code_first:
             chosen = mp.compact(chosen)
-        out, size = [], 0
+        out, size, sent = [], 0, {}
         for chunk in chosen:
-            out.append(chunk)
-            size += sum(len(mp.code_packet.clip(s).encode("utf-8")) + 8 for s in chunk[3].splitlines())
+            out.append(chunk)                              # whole: render may pass over the neighbour that shares its lines
+            seen = sent.setdefault(chunk[0], set())
+            for _, a, b, body in mp.unseen(chunk, seen):   # render shows a line once, so a repeated one fills nothing
+                seen.update(range(a, b + 1))
+                size += sum(len(mp.code_packet.clip(s).encode("utf-8")) + 8 for s in body.split("\n"))
             if size > limit:                               # the one that overflows goes too: render may shorten it
                 break
         return {"chunks": out, "searched": searched, "ran_on": self.device}
@@ -466,7 +537,9 @@ class Held:
         return {"live": True, "refreshing": self.refreshing, "files": len(self.files), "chunks": len(self.hashes), "ram_mb": round(self.ram_mb()),
                 "asked": self.asked, "last_refresh": self.last_refresh, "card": self.device, "card_held": self.gpu is not None,
                 "card_loads_seconds": self.gpu_load_seconds[-5:], "card_loads": len(self.gpu_load_seconds), "card_releases": self.gpu_releases,
-                "card_idle_seconds": round(time.monotonic() - self.gpu_used)}
+                "card_idle_seconds": round(time.monotonic() - self.gpu_used),
+                "last_refresh_age_seconds": None if self.refreshed_at is None else round(time.monotonic() - self.refreshed_at),
+                "keeper_error": self.keeper_error, "card_keeper_error": self.card_keeper_error}
 
 
 CANNOT_START = 2                          # exit code for an error that every start would repeat; argparse uses it too
@@ -490,14 +563,17 @@ def start(a):
     d = Path(a.index)
 
     note_lock = threading.Lock()
+    done = threading.Event()                                # set on stop: the keepers end and LIVE.json is not written again
 
     def note():
       with note_lock:                                       # the request handler and the card keeper both write it
+        if done.is_set():
+            return
         n = {"pid": os.getpid(), "port": server.server_address[1], "token": ticket, "root": str(Path(a.root).resolve()),
              "reserved": res.notes, "loaded_in_seconds": round(held.load_seconds, 1), "since": since, **held.status()}
         tmp = d / "LIVE.json.tmp"
         tmp.write_text(json.dumps(n, indent=1), encoding="utf-8")
-        os.replace(tmp, d / "LIVE.json")
+        replace_file(tmp, d / "LIVE.json")
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -546,13 +622,21 @@ def start(a):
     print(f"LIVE: {len(held.files):,} files, {len(held.hashes):,} chunks in {ram:,.0f} MB of RAM (limit {a.ram_mb:,} MB), loaded from the SSD copy in "
           f"{held.load_seconds:.1f}s, card {held.device}, port {server.server_address[1]}" + (" | OVER THE RAM LIMIT" if ram > a.ram_mb else ""), flush=True)
 
+    def survived(what, exc):
+        """One line in holder.log and the last error in status(); the thread carries on with its next tick."""
+        text = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {type(exc).__name__}: {exc}"
+        setattr(held, what, text)
+        print(f"{what.replace('_', ' ')}: {text}; the next tick tries again", flush=True)
+
     def keeper():
-        while True:
-            time.sleep(a.every)
-            r = held.refresh()
-            note()
-            if r.get("changed_files") or r.get("deleted_files"):
-                print(f"refresh {held.last_refresh}: {r}", flush=True)
+        while not done.wait(a.every):
+            try:
+                r = held.refresh(wait=False)                # a refresh already running covers this tick
+                note()
+                if r.get("changed_files") or r.get("deleted_files"):
+                    print(f"refresh {held.last_refresh}: {r}", flush=True)
+            except Exception as exc:                        # a failed tick must not end automatic refreshes
+                survived("keeper_error", exc)
     if a.every > 0:
         threading.Thread(target=keeper, daemon=True).start()
 
@@ -560,20 +644,27 @@ def start(a):
         """Free the card after --gpu-idle seconds without an embedding, and force-shut a stalled card: an embedding
         that runs --card-timeout seconds past its allowance ends the process hard (exit 3), so `holder.py keep`
         brings it back from the SSD copy in about a second with the card's memory freed by the system."""
-        while True:
-            time.sleep(1.0)
+        while not done.wait(1.0):
             over, n = held.stalled(a.card_timeout, 0.05)       # checked first: a stall matters more than idleness
             if over:
                 print(f"card stalled: an embedding of {n} texts ran {over:.0f}s past its allowance; force-shut (exit 3)", flush=True)
-                (d / "LIVE.json").unlink(missing_ok=True)
+                try:
+                    (d / "LIVE.json").unlink(missing_ok=True)
+                except OSError:
+                    pass                                   # the exit matters more than the notice
                 os._exit(3)
-            if a.gpu_idle > 0 and held.release_gpu(a.gpu_idle):
-                print(f"card released after {a.gpu_idle}s idle (loads so far {held.gpu_load_seconds})", flush=True)
-                note()
+            try:
+                if a.gpu_idle > 0 and held.release_gpu(a.gpu_idle):
+                    print(f"card released after {a.gpu_idle}s idle (loads so far {held.gpu_load_seconds})", flush=True)
+                    note()
+            except Exception as exc:                        # the watchdog must outlive a failed release or notice
+                survived("card_keeper_error", exc)
     threading.Thread(target=card_keeper, daemon=True).start()
     try:
         server.serve_forever()
     finally:
+        with note_lock:
+            done.set()
         held.saver.close()
         res.release()
         (d / "LIVE.json").unlink(missing_ok=True)

@@ -61,6 +61,7 @@ python -I -B scripts/meaning_packet.py --live-index LANE/index --root project --
 ```
 
 - A live batch refreshes once. Finish your edits first, and run the batch again after later edits.
+- A refresh that meets a running one waits for it (up to 240 seconds), then runs its own, so it includes every edit made before the call.
 - Open one packet and confirm a line from it before you add more reports.
 
 ```bash
@@ -94,6 +95,7 @@ A lane manages `holder.py keep` for you. For a separately built index use `pytho
 - The holder loads the model at start, then frees the GPU after 30 idle seconds. The index stays in RAM.
 - The next packet, `ask` or new chunk reloads the model on demand.
 - In `status`, `holder.card` names the device and `holder.card_held` shows whether the model is loaded.
+- `holder.last_refresh_age_seconds` is the time since the last successful refresh. `holder.keeper_error` and `holder.card_keeper_error` show the last error each background thread survived, with its time. A large age with an error means automatic refreshes are failing; read `holder.log`.
 - `--gpu-idle 120` waits longer before release. `--gpu-idle 0` keeps the model loaded, so ask first on a shared computer.
 - `--reserve` asks Windows to lock the index pieces, pin memory and keep the computer awake. It does not lock the project.
 
@@ -163,7 +165,7 @@ These numbers are from one tree of 320,000 files and 12 GB on one laptop, measur
 
 ## When something fails
 
-- **`held` is false.** Read `why_not_held`, then `index.log` or `holder.log` in the lane. Close the lane, fix the cause and open it again.
+- **`held` is false.** Read `why_not_held`, then `index.log` or `holder.log` in the lane. Close the lane, fix the cause and open it again. When the holder is not live within 300 seconds, `open` stops it with every process it started. If `why_not_held` says the holder is not confirmed stopped, check the processes it names first.
 - **`held` is true but `live` is false.** Pause the batch. The holder may be restarting, so check `status` again.
 - **`held` is false but `live` is true.** `close` will not stop this holder. The owner can run `python -I -B scripts/bridge.py LANE/index stop`.
 - **Exit 3 from `lane.py`.** The lane is in the wrong state or a holder notice exists. Do not delete `LIVE.json` to get past it.
