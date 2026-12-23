@@ -3,6 +3,7 @@ import unittest
 import direct_run
 
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -32,6 +33,8 @@ def test_g240_wrong_case_spelling_rejected(tmp_path, monkeypatch):
 
     monkeypatch.setattr(job, "checked_path", checked)
     monkeypatch.setattr(job, "read_file", read)
+    real_exists = os.path.lexists                    # and says the name is there: a Linux disk would not
+    monkeypatch.setattr(job.os.path, "lexists", lambda p: real_exists(p) or Path(p).name.lower() in map(str.lower, os.listdir(Path(p).parent)))
     with pytest.raises(ValueError, match="unexpected resolved path"):
         job.build(root, files, out, 300_000)
     assert not out.exists()

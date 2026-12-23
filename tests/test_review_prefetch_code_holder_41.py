@@ -89,7 +89,7 @@ def refusal(tmp_path, monkeypatch, capsys, made_with, model, folder="bge-small")
     """What check_start says against a manifest made with `made_with`; '' when the holder may start."""
     h = load_holder(monkeypatch)
     index = tmp_path / "index"
-    index.mkdir()
+    index.mkdir(parents=True)
     (tmp_path / "models" / folder).mkdir(parents=True)
     (index / "manifest.json").write_text(json.dumps({"max_tokens": 512, "shards": [], "model": made_with}), encoding="utf-8")
     monkeypatch.chdir(tmp_path / "models" / folder)

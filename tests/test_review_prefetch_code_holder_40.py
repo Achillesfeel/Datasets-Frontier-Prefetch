@@ -354,7 +354,7 @@ class ServerTests(unittest.TestCase):
         s = socket.create_connection(("127.0.0.1", self.note["port"]), timeout=10)
         s.sendall(head)
         time.sleep(0.3)                                         # the holder is waiting for the body
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, __import__("struct").pack("hh", 1, 0))
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, __import__("struct").pack("hh" if os.name == "nt" else "ii", 1, 0))    # struct linger: shorts on Windows, ints elsewhere
         s.close()                                               # a reset, not an orderly end
         time.sleep(0.5)
         print("PROOF_REACHED", flush=True)
