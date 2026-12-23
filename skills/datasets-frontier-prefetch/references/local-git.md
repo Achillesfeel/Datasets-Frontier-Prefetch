@@ -7,7 +7,7 @@ For commit data that never changes, such as the subject line, use the requested 
 - A tree, blob or tag ID prints its raw content.
 - In a terminal session it opens a scrolling viewer and waits for a key, so an agent hangs. `--no-pager` stops this.
 
-Set `GIT_NO_LAZY_FETCH=1` in the environment. Leave out the `--no-lazy-fetch` option, because git before 2.44 rejects it. Git 2.44 and later then fetch nothing from a promisor remote. On older git in a partial clone, a missing object can still be fetched, so check first: run `git --version`, then `git -C <checkout> config --get-regexp 'remote\..*\.promisor'`. If git is older than 2.44 and the check prints a line, do not run the steps below. Report the IDs as a gap, or read them from GitHub when that is in scope.
+Set `GIT_NO_LAZY_FETCH=1` in the environment. Leave out the `--no-lazy-fetch` option, because git before 2.44 rejects it. Git 2.45 and later then fetch nothing from a promisor remote. On older git in a partial clone, a missing object can still be fetched, so check first: run `git --version`, then `git -C <checkout> config --get-regexp 'remote\..*\.promisor'`. If git is older than 2.45 and the check prints a line, do not run the steps below. Report the IDs as a gap, or read them from GitHub when that is in scope.
 
 1. Run `git cat-file --batch-check` over every input ID. It prints one line per input, in input order and with duplicates kept. Each line reads `<id> <type> <size>` or `<id> missing`.
 2. Run one `git --no-pager show` over the unique IDs whose type is `commit`. With the flags in the examples below, it prints one line per commit: full ID, tab, subject. Map each ID to its subject.
@@ -19,7 +19,7 @@ Copy one of the two examples below; do not rebuild it from memory. Replace the c
 
 The first example needs Bash 4 or later. Check with `bash --version`; macOS ships 3.2. If yours is older, use the PowerShell example, or ask the user to install a newer Bash. On macOS with Homebrew, the command is `brew install bash`.
 
-Save the Bash example as a file and run it with that Bash. Do not paste it into an interactive shell, because its `exit 1` closes that shell.
+Save the Bash example as a file outside the checkout and run it with that Bash. Do not paste it into an interactive shell, because its `exit 1` closes that shell.
 
 ```bash
 export GIT_NO_LAZY_FETCH=1
@@ -41,6 +41,8 @@ done
 
 ```powershell
 $env:GIT_NO_LAZY_FETCH = '1'
+# git prints UTF-8; the console default code page garbles non-ASCII subjects
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $repo = '<checkout>'
 $ids = @('<full-id-1>', '<full-id-2>', '<full-id-1>')
 $info = @($ids | git --no-replace-objects -C $repo cat-file --batch-check)

@@ -33,8 +33,11 @@ def test_h085_model_load_is_seen_by_watchdog(monkeypatch):
     held = object.__new__(holder.Held)
     held.model, held.max_tokens = "model-dir", 128
     held.gpu_lock, held.gpu, held.device = threading.Lock(), None, None
-    held.gpu_load_seconds, held.gpu_used, held.embedding = [], time.monotonic(), None
+    held.gpu_load_seconds, held.gpu_used, held.embedding = [], 0.0, None
     during_load, during_embed = [], []
+    # A clock that moves on at every reading: the real one can give two equal readings, which would hide a start not renewed.
+    ticks = iter(range(1, 10**6))
+    monkeypatch.setattr(holder, "time", types.SimpleNamespace(monotonic=lambda: float(next(ticks)), perf_counter=time.perf_counter))
 
     class FakeGpu:
         device = "cpu"
@@ -55,7 +58,7 @@ def test_h085_model_load_is_seen_by_watchdog(monkeypatch):
     assert marker is not None, "the load ran with self.embedding unset, so a stuck load is invisible to stalled()"
     assert over > 0 and n == 2
     assert during_embed[0] is not None and during_embed[0][1] == 2
-    assert during_embed[0][0] >= marker[0]          # the clock is started again for the embedding itself
+    assert during_embed[0][0] > marker[0]           # the clock is started again for the embedding itself
     assert held.embedding is None                   # cleared when done
     assert held.stalled(-1000.0, 0.0) == (0, 0)
 

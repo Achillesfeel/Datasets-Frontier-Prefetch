@@ -42,11 +42,13 @@ differ; 7 a step failed. Standard library only: the other scripts are started as
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import errno
 import http.client
 import io
 import json
 import os
 from pathlib import Path
+import signal
 import stat
 import subprocess
 import sys
@@ -63,7 +65,8 @@ KILL_WAIT = 10           # seconds a failed open waits for the processes it ends
 ASK_AT_ONCE = 4          # findings check puts to the holder at one time; its listen queue takes five
 FIRST_LINE = 300         # characters of a verdict's first line the closing page shows
 MARGIN = 3               # lines either side a quote may sit on, as the holder's confirm allows
-LINE_MAX = 64 * 1024 * 1024    # characters of one line the disk check holds in memory; a longer one is refused
+LINE_MAX = 64 * 1024 * 1024    # characters of one line the disk check holds in memory; a longer one is refused,
+                               # and all of a verdict's first line that close reads
 
 
 def now():
@@ -109,15 +112,20 @@ def read_lane(lane):
 
 def write_lane(lane, info):
     p = Path(lane) / "LANE.json"
-    tmp = p.with_name("LANE.json.tmp")
-    tmp.write_text(json.dumps(info, indent=1, ensure_ascii=False), encoding="utf-8")
-    for n in range(20):
-        try:
-            return os.replace(tmp, p)
-        except PermissionError:                       # Windows, while another chat reads it: tried for about a second
-            if n == 19:
-                raise
-            time.sleep(0.05)
+    tmp = p.with_name(f"LANE.json.{os.getpid()}.tmp")    # its own: a close and a second chat can write at one time
+    try:
+        tmp.write_text(json.dumps(info, indent=1, ensure_ascii=False), encoding="utf-8")
+        for n in range(20):
+            try:
+                return os.replace(tmp, p)
+            except PermissionError:                   # Windows, while another chat reads it: tried for about a second
+                if n == 19:
+                    raise
+                time.sleep(0.05)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 @contextlib.contextmanager
@@ -213,11 +221,19 @@ def in_lane(rel, prefix):
     return b == "" or a == b or a.startswith(b + "/")
 
 
+class Walked(dict):
+    """What walk found, and the folders and entries it could not read: their files are in neither."""
+    unread = frozenset()
+
+
 def walk(root):
     """Match the opening snapshot exactly, including link and junction exclusions."""
     sys.path.insert(0, str(HERE))
     import count
-    return {rel: (size, modified) for rel, size, modified, _ in count.walk(root)}
+    unread = set()
+    found = Walked((rel, (size, modified)) for rel, size, modified, _ in count.walk(root, unread=unread))
+    found.unread = unread
+    return found
 
 
 def load_snapshot(lane):
@@ -238,8 +254,15 @@ def drop_lane_rows(folder, prefix):
         if p.is_file():
             keep = [line for line in p.read_text(encoding="utf-8").splitlines(True)
                     if not in_lane(count.decode_path(line.rstrip("\n").split("\t", 3)[-1]), prefix)]
-            with open(p, "w", encoding="utf-8", newline="\n") as fh:      # Path.write_text takes newline only from Python 3.10
-                fh.write("".join(keep))
+            tmp = p.with_name(f"{name}.{os.getpid()}.tmp")    # replaced whole, as write_lane does: a cut one reads as files added
+            try:
+                with open(tmp, "w", encoding="utf-8", newline="\n") as fh:    # Path.write_text takes newline only from Python 3.10
+                    fh.write("".join(keep))
+                count.replace_file(tmp, p)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+                raise
 
 
 # ---- open ---------------------------------------------------------------------------------------------------------
@@ -368,7 +391,7 @@ def stop_tree_windows(proc):
             proc.kill()
             return [proc.pid]
         while True:
-            left, rows, new = alive(), parents(), False
+            left, times, rows, new = alive(), start_times(), parents(), False      # the times first: an id in both is no newer than its row
             refused.clear()                           # one that was only on its way out is gone by the next pass
             again = rows is not None
             while again:                              # children of children, in whatever order the list gives them
@@ -383,7 +406,10 @@ def stop_tree_windows(proc):
                             if started is None or tree[parent][1] <= started <= ended.get(parent, started):
                                 refused.add(pid)      # else a reused id, as below
                             continue
-                        tree[pid], again = (None, tree[parent][1]), True
+                        started = times.get(pid)      # its own start, where known: a stranger's child left under this id is older
+                        if started is None or not tree[parent][1] <= started <= ended.get(parent, started):
+                            started = tree[parent][1]
+                        tree[pid], again = (None, started), True
                         ended[pid] = file_time(time_ns())
                         continue
                     started = born(handle)
@@ -438,7 +464,6 @@ def stop_tree(proc):
         left = stop_tree_windows(proc)
         proc.poll()
         return left
-    import signal
     end = time.monotonic() + KILL_WAIT
     while True:
         try:
@@ -491,29 +516,46 @@ def start_holder(root, lane, model, every, reserve=False, gpu_idle=30, named=Non
     if reserve:
         cmd.append("--reserve")
     kw = {"stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT, "env": child_env(), "close_fds": True}
-    if os.name == "nt":
-        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    proc = None
+    try:                                              # from before the start: Ctrl+C does not reach the detached holder
+        pressed, old = [], signal.getsignal(signal.SIGINT)
         try:
-            proc = subprocess.Popen(cmd, creationflags=flags | 0x01000000, **kw)     # CREATE_BREAKAWAY_FROM_JOB
-        except OSError:
-            proc = subprocess.Popen(cmd, creationflags=flags, **kw)               # the job does not allow breakaway
-    else:
-        proc = subprocess.Popen(cmd, start_new_session=True, **kw)
-    log.close()
-    end = time.monotonic() + LIVE_WAIT
-    try:
+            # Ctrl+C waits until the process has a name here: one raised inside Popen would leave it running, unnamed.
+            if old not in (None, signal.SIG_IGN):     # None: a handler Python did not set, and could not put back
+                with contextlib.suppress(ValueError):     # not the main thread: Ctrl+C does not come here
+                    signal.signal(signal.SIGINT, lambda *_: pressed.append(1))
+            if os.name == "nt":
+                flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+                try:
+                    proc = subprocess.Popen(cmd, creationflags=flags | 0x01000000, **kw)     # CREATE_BREAKAWAY_FROM_JOB
+                except OSError:
+                    proc = subprocess.Popen(cmd, creationflags=flags, **kw)           # the job does not allow breakaway
+            else:
+                proc = subprocess.Popen(cmd, start_new_session=True, **kw)
+        finally:
+            log.close()
+            if old is not None:
+                with contextlib.suppress(ValueError):
+                    signal.signal(signal.SIGINT, old)
+        if pressed:
+            raise KeyboardInterrupt
+        end = time.monotonic() + LIVE_WAIT
         if named:
             named(proc)
         while True:
             late = time.monotonic() >= end            # read before the look, so a holder live at the last moment is kept
-            if live_note(lane).is_file():
-                return proc, None
-            if proc.poll() is not None or late:
+            gone = proc.poll() is not None            # before the note: a holder that fails writes one on its way out
+            if not gone and live_note(lane).is_file():
+                with contextlib.suppress(ValueError):     # a note cut short is not there yet
+                    if read_live(lane) is not None:
+                        return proc, None
+            if gone or late:
                 break
             time.sleep(0.5)
     except BaseException:                             # Ctrl+C: no LANE.json will name this holder, so nothing would stop it
-        left = stop_tree(proc)
-        drop_dead_note(lane, left == [])
+        if proc:
+            left = stop_tree(proc)
+            drop_dead_note(lane, left == [])
         raise
     code = proc.returncode
     left = stop_tree(proc)
@@ -573,11 +615,17 @@ def open_lane(a, root, lane):
     t = time.perf_counter()
     r = subprocess.run([sys.executable, "-B", str(HERE / "count.py"), "build", str(root), str(lane / "count-open"), "--seconds", "60"],
                        capture_output=True, text=True, encoding="utf-8", errors="replace", env=child_env(), stdin=subprocess.DEVNULL)
-    (lane / "count.log").write_text(r.stdout + r.stderr, encoding="utf-8")
+    try:
+        (lane / "count.log").write_text(r.stdout + r.stderr, encoding="utf-8")
+    except OSError as exc:                            # a full disk, or a log another program holds
+        return say({"error": f"count.log could not be written: {exc}"}, EXIT_FAILED)
     if r.returncode != 0 or not (lane / "count-open" / "files.tsv").is_file():
         return say({"error": f"count.py build failed with code {r.returncode}; see count.log in the lane"}, EXIT_FAILED)
     drop_lane_rows(lane / "count-open", prefix)
-    counted = len(load_snapshot(lane))
+    sys.path.insert(0, str(HERE))
+    import packet                                     # the size note; standard library only
+    snap = load_snapshot(lane)                        # read once, before LANE.json: nothing may fail between that and the answer
+    counted, size_note = len(snap), packet.size_note(sum(s for s, _ in snap.values()), len(snap))
     info = {"root": str(root.resolve()), "lane": str(lane.resolve()), "opened": now(), "note": a.note or "", "state": "open",
             "held": False, "why_not_held": None, "holder_pid": None, "model": None, "every": a.every, "files_at_open": counted,
             "count_seconds": round(time.perf_counter() - t, 1), "closed": None}
@@ -590,7 +638,11 @@ def open_lane(a, root, lane):
         if lacking:
             info["why_not_held"] = "missing: " + "; ".join(lacking) + ". The count and the closing page work without the holder."
         else:
-            with open(lane / "index.log", "w", encoding="utf-8") as log:
+            try:
+                log = open(lane / "index.log", "w", encoding="utf-8")
+            except OSError as exc:
+                return say({"error": f"index.log could not be written: {exc}"}, EXIT_FAILED)
+            with log:
                 b = subprocess.run([sys.executable, "-B", str(HERE / "index.py"), "build", str(root), str(lane / "index"), "--model", model],
                                    stdout=log, stderr=subprocess.STDOUT, env=child_env(), stdin=subprocess.DEVNULL)
             if b.returncode != 0:
@@ -622,10 +674,6 @@ def open_lane(a, root, lane):
             raise
         unsure = f"; the holder is not confirmed stopped, check process {', '.join(map(str, left))}" if left else ""
         return say({"error": f"LANE.json could not be written: {exc}{unsure}"}, EXIT_FAILED)
-    sys.path.insert(0, str(HERE))
-    import packet                                     # the size note; standard library only
-    snap = load_snapshot(lane)
-    size_note = packet.size_note(sum(s for s, _ in snap.values()), len(snap))
     return say(info | ({"size_note": size_note} if size_note else {}))
 
 
@@ -633,16 +681,22 @@ def open_lane(a, root, lane):
 
 def changes(lane, info, refresh=True):
     """The lists come from lane's own walk. refresh=False skips the holder's refresh: for
-    close, which stops the holder anyway, and for changed --no-refresh."""
+    close, which stops the holder anyway, and for changed --no-refresh. {"error": why} when the root cannot be read."""
     refresh = ask_holder(lane, "/refresh", {}) if refresh else None
     root = info["root"]
     prefix = lane_prefix(root, lane)
     before = load_snapshot(lane)
-    after = {r: v for r, v in walk(root).items() if not in_lane(r, prefix)}
+    found = walk(root)
+    after = {r: v for r, v in found.items() if not in_lane(r, prefix)}
     before = {r: v for r, v in before.items() if not in_lane(r, prefix)}
     added = sorted(r for r in after if r not in before)
     deleted = sorted(r for r in before if r not in after)
     changed = sorted(r for r in after if r in before and after[r] != before[r])
+    unread = getattr(found, "unread", ())
+    hidden = [r for r in deleted if any(u in ("", r) or r.startswith(u + "/") for u in unread)]
+    if hidden:                                        # a folder that cannot be listed hides its files: they are not deleted
+        return {"error": f"{len(unread)} folder(s) or entries under the root cannot be read, and {len(hidden)} file(s) counted at "
+                         f"open sit there: they may still be there. Root: {root}; nothing was compared"}
     return {"lane": str(Path(lane).resolve()), "root": root, "since": info.get("opened"), "holder_refresh": refresh,
             "counts": {"added": len(added), "changed": len(changed), "deleted": len(deleted)},
             "added": added, "changed": changed, "deleted": deleted}
@@ -659,11 +713,27 @@ def need_lane(lane):
     return info
 
 
+def root_gone(info):
+    """Why the lists cannot be made, when the root is not a folder now or cannot be listed: an unplugged drive, a
+    rename, a share that is offline, another login's folder. The walk would find nothing, and every file would be
+    listed as deleted."""
+    try:
+        with os.scandir(info["root"]):
+            there = True
+    except (OSError, ValueError):
+        there = False
+    return None if there else f"the root is not there or cannot be read: {info['root']}; nothing was compared"
+
+
 def cmd_changed(a):
     info = need_lane(a.lane)
     if info is None:
         return EXIT_NO_LANE
-    return say(changes(a.lane, info, refresh=not a.no_refresh))
+    gone = root_gone(info)
+    if gone:
+        return say({"error": gone}, EXIT_FAILED)
+    ch = changes(a.lane, info, refresh=not a.no_refresh)
+    return say(ch, EXIT_FAILED if "error" in ch else EXIT_OK)
 
 
 # ---- check and compare --------------------------------------------------------------------------------------------
@@ -710,7 +780,7 @@ def disk_lines(root, rel, wanted):
         need = {n for line in wanted for n in range(line - MARGIN, line + MARGIN + 1)}
         last, got, n = max(need), {}, 1
         # The path checked is the one opened, without waiting: a pipe put there since the check is seen on the handle.
-        with open(real, encoding="utf-8", errors="replace",
+        with open(real, encoding="utf-8", errors="replace", newline="\n",     # lines end at LF only, as in the rest of the tool
                   opener=lambda f, flags: os.open(f, flags | getattr(os, "O_NONBLOCK", 0))) as fh:
             if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
                 return None, "the file is not on disk"
@@ -724,8 +794,12 @@ def disk_lines(root, rel, wanted):
                     n += 1
     except PermissionError:                           # another login's folder, or a file another program holds
         return None, "the file cannot be read: permission denied"
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
         return None, "the file is not on disk"
+    except OSError as exc:                            # there, but not read: a cloud file not fetched, a share that dropped
+        if exc.errno in (errno.EINVAL, errno.ENAMETOOLONG):       # no file can have this name: nothing says it is there
+            return None, "the path cannot be read"
+        return None, f"the file cannot be read: {exc.strerror or type(exc).__name__}"
     except (ValueError, RuntimeError):                # a NUL in the path, or a link that loops (Python 3.12 or older)
         return None, "the path cannot be read"
     return got, None
@@ -753,15 +827,34 @@ def is_comment(raw):
     return raw.startswith("#") and not (len(parts) == 3 and not raw[1:2].isspace() and parts[1].strip().isdecimal())
 
 
+def plain_rel(text):
+    """A finding's path with forward slashes and without the "." and empty parts a model reply adds (./a, a//b, a/).
+    ".." and a leading slash stay, to be refused."""
+    rel = text.strip().replace("\\", "/")
+    kept = "/".join(p for p in rel.split("/") if p not in ("", "."))
+    return rel if rel.startswith("/") or not kept else kept
+
+
+def tsv_lines(path):
+    """The numbered lines of a findings or check file. Split at LF only: a form feed can sit in a quote, and so can a
+    lone CR, which read_text would turn into LF. The CR of a CRLF ending is dropped."""
+    for n, raw in enumerate(Path(path).read_bytes().decode("utf-8-sig").split("\n"), 1):
+        yield n, raw[:-1] if raw.endswith("\r") else raw
+
+
 def read_findings(path):
     rows = []
-    for n, raw in enumerate(Path(path).read_text(encoding="utf-8-sig").split("\n"), 1):
+    for n, raw in tsv_lines(path):
         if not raw.strip() or is_comment(raw):
             continue
         parts = raw.split("\t", 2)
         if len(parts) < 3:
             raise ValueError(f"a finding needs path, line and quoted words, separated by tabs: {raw!r}")
-        rel, line, quote = parts[0].strip().replace("\\", "/"), int(parts[1]), unquote(parts[2])
+        try:
+            line = int(parts[1])
+        except ValueError:
+            raise ValueError(f"row {n}: line number must be a whole number: {parts[1]!r}") from None
+        rel, quote = plain_rel(parts[0]), unquote(parts[2])
         if not rel or line < 1 or not quote.strip():
             raise ValueError(f"row {n} needs a path, positive line number and non-empty quote")
         rows.append((rel, line, quote))
@@ -846,13 +939,16 @@ def cmd_check(a):
 def read_rows(path):
     """Keep all quotes at each location. Order and the choice of disk or holder are immaterial."""
     rows = {}
-    for raw in Path(path).read_text(encoding="utf-8-sig").split("\n"):      # as read_findings: a form feed can sit in a quote
+    for n, raw in tsv_lines(path):
         if not raw.strip() or is_comment(raw):
             continue
         p = raw.split("\t")
         if len(p) < 3:
             raise ValueError(f"{path}: a row needs at least path, line and a third column: {raw!r}")
-        key = (p[0].strip().replace("\\", "/"), int(p[1]))
+        try:
+            key = (plain_rel(p[0]), int(p[1]))
+        except ValueError:
+            raise ValueError(f"{path}: row {n}: line number must be a whole number: {p[1]!r} in {raw!r}") from None
         if p[2] in ("CONFIRMED", "NOT CONFIRMED") and len(p) >= 5:
             quote = squash(p[4])
             value = ("check", p[2], p[3], quote)
@@ -860,7 +956,7 @@ def read_rows(path):
             quote = squash(unquote("\t".join(p[2:])))
             value = ("quote", quote)
         if not key[0] or key[1] < 1 or not quote:
-            raise ValueError("expected a path, positive line number and non-empty quote")
+            raise ValueError(f"{path}: expected a path, positive line number and non-empty quote: {raw!r}")
         rows.setdefault(key, []).append(value)
     if not rows:
         raise ValueError("no rows to compare")
@@ -894,7 +990,8 @@ def verdicts(root, paths):
                 raw.seek(0)
                 encoding = "utf-16" if mark in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
                 fh = io.TextIOWrapper(raw, encoding=encoding, errors="replace")
-                first = next((s.strip() for s in fh if s.strip()), "(empty)")
+                # A line is taken LINE_MAX characters at a time: a huge report with no line end is not held whole.
+                first = next((s.strip() for s in iter(lambda: fh.readline(LINE_MAX), "") if s.strip()), "(empty)")
         except OSError:
             first = "(could not be read)"
         out.append((rel, first))
@@ -1042,14 +1139,20 @@ def close_lane(a, info):
     except ValueError as exc:
         return say({"error": f"{exc}; lane remains open"}, EXIT_FAILED)
     if live is not None and (not isinstance(live.get("root"), str) or not live["root"]
-                             or Path(live["root"]).resolve() != Path(info["root"]).resolve()):
+                             or (Path(live["root"]).resolve() != Path(info["root"]).resolve()
+                                 and not same_folder(live["root"], info["root"]))):   # as open: one folder, typed two ways
         return say({"error": "foreign holder: check the lane before closing"}, EXIT_STATE)
-    ch = changes(a.lane, info, refresh=False)
+    gone = root_gone(info)
+    ch = {"error": gone} if gone else changes(a.lane, info, refresh=False)
+    lost = ch.get("error")                            # close still stops the holder; the page says so and lists nothing as deleted
+    if lost:
+        ch = {"counts": None, "added": [], "changed": [], "deleted": []}
     closed = now()
     found = verdicts(info["root"], ch["added"] + ch["changed"])
     page = [f"# Lane closed: {info.get('note') or '(no note)'}", "",
             f"- Root: {info['root']}", f"- Opened: {info.get('opened')}", f"- Closed: {closed}",
             f"- Held by the holder: {'yes' if info.get('held') else 'no, by the count alone'}",
+            f"- Not compared: {lost}" if lost else
             f"- Added {ch['counts']['added']}, changed {ch['counts']['changed']}, deleted {ch['counts']['deleted']}", "",
             "## Checkers' verdicts (first line of each VERIFY-REPORT.md added or changed)", ""]
     page += [f"- {rel}: {first if len(first) <= FIRST_LINE else first[:FIRST_LINE] + ' ...'}" for rel, first in found[:PAGE_LIST]] or ["- none found", ""]
@@ -1057,52 +1160,69 @@ def close_lane(a, info):
         page.append(f"- ... and {len(found) - PAGE_LIST} more (the output of this close lists them all)")
     if found:
         page.append("")
-    page += page_list("Added", ch["added"]) + page_list("Changed", ch["changed"]) + page_list("Deleted", ch["deleted"])
+    if not lost:
+        page += page_list("Added", ch["added"]) + page_list("Changed", ch["changed"]) + page_list("Deleted", ch["deleted"])
     dest = Path(a.page) if a.page else Path(a.lane) / "CLOSE.md"
+    if dest.is_dir():                                 # found now, not after the holder has stopped
+        return say({"error": f"the closing page could not be written: {dest} is a folder; lane remains open"}, EXIT_FAILED)
+    draft = dest.with_name(f"{dest.name}.{os.getpid()}.tmp")    # beside the page, and put in its place only once the holder has stopped
     try:
-        with open(dest, "w", encoding="utf-8", newline="\n") as fh:       # Path.write_text takes newline only from Python 3.10
-            fh.write("\n".join(page))
-    except OSError as exc:
-        return say({"error": f"the closing page could not be written: {exc}; lane remains open"}, EXIT_FAILED)
-    stopped, code, note, keeper = None, EXIT_OK, live_note(a.lane), info.get("holder_pid")
-    written = Path(a.lane) / "LANE.json"              # open wrote it while the holder ran
-    silent = False                                    # True when /stop got no answer: the holder may be gone
-    if abandoned:
-        left = stop_abandoned(a.lane, keeper, written)
-        if left or note.is_file():
-            which = f", check process {', '.join(map(str, left))}" if left else ""
-            stale = f". If no holder is running, remove {note} and close again" if note.is_file() else ""
-            return say({"error": f"the holder is not confirmed stopped{which}; the lane is not closed{stale}", "page": str(dest)}, EXIT_FAILED)
-        stopped = True
-    elif info.get("held") and note.is_file():
-        silent = ask_holder(a.lane, "/stop", {}) is None
-        if (silent and live and has_ended(live.get("pid"), note) and has_ended(keeper, written)
-                and note.is_file()):                  # looked at again: a holder that removed it on its way out did stop
-            return say({"error": "the holder has already ended but left LIVE.json behind; lane remains open. Remove "
-                                 f"{note} and close again", "page": str(dest)}, EXIT_FAILED)
-        end = time.monotonic() + STOP_WAIT
-        while note.is_file() and time.monotonic() < end:
-            time.sleep(0.05)
-        stopped = not note.is_file() and wait_for_keeper(keeper, written)
-        if stopped is False:
-            code = EXIT_FAILED
-    elif info.get("held"):                            # no notice, but an earlier close may have left the process ending
-        stopped = wait_for_keeper(keeper, written)
-        if stopped is False:
-            code = EXIT_FAILED
-    if code:
-        error = "holder has not stopped yet; lane remains open"
-        if silent and note.is_file():                 # a holder that died can leave LIVE.json, and its id to another process
-            error += f". The holder did not answer /stop and {note} may be stale: if no holder is running, remove it and close again"
-        return say({"error": error, "page": str(dest)}, code)
-    info.update(state="closed", closed=closed, page=str(dest), holder_stopped=stopped)
-    try:
-        write_lane(a.lane, info)
-    except OSError as exc:                            # the page is written and the holder stopped; only the state is not
-        return say({"error": f"the closed state could not be recorded: LANE.json could not be written: {exc}; lane remains open. "
-                             "Close again", "page": str(dest), "holder_stopped": stopped}, EXIT_FAILED)
-    return say({"state": "closed", "page": str(dest), "closed": closed, "counts": ch["counts"], "verdicts": [{"path": r, "first_line": f} for r, f in found],
-                "holder_stopped": stopped})
+        try:
+            # A file name can hold what UTF-8 cannot, an unpaired surrogate: written as \udc80, not refused.
+            with open(draft, "w", encoding="utf-8", errors="backslashreplace", newline="\n") as fh:
+                fh.write("\n".join(page))
+        except OSError as exc:
+            return say({"error": f"the closing page could not be written: {exc}; lane remains open"}, EXIT_FAILED)
+        stopped, code, note, keeper = None, EXIT_OK, live_note(a.lane), info.get("holder_pid")
+        written = Path(a.lane) / "LANE.json"              # open wrote it while the holder ran
+        silent = False                                    # True when /stop got no answer: the holder may be gone
+        if abandoned:
+            left = stop_abandoned(a.lane, keeper, written)
+            if left or note.is_file():
+                which = f", check process {', '.join(map(str, left))}" if left else ""
+                stale = f". If no holder is running, remove {note} and close again" if note.is_file() else ""
+                return say({"error": f"the holder is not confirmed stopped{which}; the lane is not closed{stale}"}, EXIT_FAILED)
+            stopped = True
+        elif info.get("held") and note.is_file():
+            silent = ask_holder(a.lane, "/stop", {}) is None
+            if (silent and live and has_ended(live.get("pid"), note) and has_ended(keeper, written)
+                    and note.is_file()):                  # looked at again: a holder that removed it on its way out did stop
+                return say({"error": "the holder has already ended but left LIVE.json behind; lane remains open. Remove "
+                                     f"{note} and close again"}, EXIT_FAILED)
+            end = time.monotonic() + STOP_WAIT
+            while note.is_file() and time.monotonic() < end:
+                time.sleep(0.05)
+            stopped = not note.is_file() and wait_for_keeper(keeper, written)
+            if stopped is False:
+                code = EXIT_FAILED
+        elif info.get("held"):                            # no notice, but an earlier close may have left the process ending
+            stopped = wait_for_keeper(keeper, written)
+            if stopped is False:
+                code = EXIT_FAILED
+        if code:
+            error = "holder has not stopped yet; lane remains open"
+            if silent and note.is_file():                 # a holder that died can leave LIVE.json, and its id to another process
+                error += f". The holder did not answer /stop and {note} may be stale: if no holder is running, remove it and close again"
+            return say({"error": error}, code)
+        try:
+            os.replace(draft, dest)
+        except OSError as exc:                        # the holder has stopped; an earlier page is as it was
+            return say({"error": f"the closing page could not be put in place: {exc}; lane remains open. Close again",
+                        "page": str(dest), "holder_stopped": stopped}, EXIT_FAILED)
+        info.update(state="closed", closed=closed, page=str(dest), holder_stopped=stopped)
+        try:
+            write_lane(a.lane, info)
+        except OSError as exc:                            # the page is written and the holder stopped; only the state is not
+            return say({"error": f"the closed state could not be recorded: LANE.json could not be written: {exc}; lane remains open. "
+                                 "Close again", "page": str(dest), "holder_stopped": stopped}, EXIT_FAILED)
+        done = {"state": "closed", "page": str(dest), "closed": closed, "counts": ch["counts"],
+                "verdicts": [{"path": r, "first_line": f} for r, f in found], "holder_stopped": stopped}
+        if lost:                                          # closed, but the step that compares failed: not a clean close
+            return say({"error": f"{lost}. The lane is closed all the same", **done}, EXIT_FAILED)
+        return say(done)
+    finally:                                          # a close that was refused or cut short leaves no draft
+        with contextlib.suppress(OSError):
+            draft.unlink()
 
 
 def cmd_status(a):

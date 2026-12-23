@@ -21,9 +21,10 @@ import count  # noqa: E402
 
 try:
     import numpy as np
-    import holder
-except ImportError:                                  # numpy or onnxruntime missing on this machine
+except ImportError:                                  # numpy missing on this machine: the holder tests are skipped
     holder = None
+else:
+    import holder                                    # outside the try: a holder.py that cannot be imported is a failure
 
 
 class FakeSaver:
@@ -66,9 +67,8 @@ def write(path, body):
     path.write_text(body, encoding="utf-8")
 
 
-@unittest.skipIf(holder is None, "holder needs numpy")
-class PruneTests(unittest.TestCase):
-    """P1-1: a refresh does not descend into folders it would drop anyway."""
+class Tree(unittest.TestCase):
+    """A root with one source file, and folders a refresh drops."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -80,6 +80,11 @@ class PruneTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+
+@unittest.skipIf(holder is None, "holder needs numpy")
+class PruneTests(Tree):
+    """P1-1: a refresh does not descend into folders it would drop anyway."""
 
     def test_refresh_never_scans_skipped_folders(self):
         h = bare(self.root)
@@ -95,6 +100,10 @@ class PruneTests(unittest.TestCase):
         self.assertEqual(reads, ["src/app.py"])
         self.assertEqual(out["changed_files"], 1)
         self.assertFalse([p for p in scanned if "node_modules" in p or ".git" in p], scanned)
+
+
+class CountWalkTests(Tree):
+    """count.walk needs neither numpy nor the holder, so this runs on every machine."""
 
     def test_count_walk_still_walks_everything_without_a_prune_set(self):
         full = {r for r, *_ in count.walk(str(self.root))}

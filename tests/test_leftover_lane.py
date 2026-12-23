@@ -1,3 +1,7 @@
+import unittest
+
+import direct_run
+
 import importlib
 import json
 from pathlib import Path
@@ -23,15 +27,18 @@ OPENER = ("import importlib, sys\n"
           "sys.exit(t.lane.main(['open', sys.argv[3], sys.argv[4]]))\n")
 
 
-def fake(stop, put=setattr):
-    """No model and no index build; the holder is KEEPER."""
+def fake(stop, put=setattr, started=None):
+    """No model and no index build; the holder is KEEPER. started: gets each holder process."""
     def run(cmd, **kw):
         if any(str(c).endswith("index.py") for c in cmd):
             return subprocess.CompletedProcess(cmd, 0)
         return subprocess.run(cmd, **kw)
 
     def popen(cmd, **kw):
-        return subprocess.Popen([sys.executable, "-c", KEEPER, str(stop)], **kw)
+        proc = subprocess.Popen([sys.executable, "-c", KEEPER, str(stop)], **kw)
+        if started is not None:
+            started.append(proc)
+        return proc
     put(lane, "missing", lambda model: ([], "model"))
     put(lane, "subprocess", SimpleNamespace(**{**vars(subprocess), "run": run, "Popen": popen}))
 
@@ -102,7 +109,8 @@ def test_interrupted_open_leaves_the_lane_as_it_was(tmp_path, monkeypatch, befor
     stop = tmp_path / "stop"
     if before:
         lane.write_lane(folder, {"root": str(root.resolve()), "state": before})
-    fake(stop, monkeypatch.setattr)
+    holders = []
+    fake(stop, monkeypatch.setattr, holders)
     seen, real_sleep = [], time.sleep
 
     def sleep(seconds):
@@ -114,8 +122,12 @@ def test_interrupted_open_leaves_the_lane_as_it_was(tmp_path, monkeypatch, befor
     try:
         with pytest.raises(KeyboardInterrupt):
             lane.main(["open", str(root), str(folder)])
+        ended = [proc.poll() is not None for proc in holders]     # read before the stop file can end the holder
     finally:
         stop.write_text("", encoding="utf-8")
+        for proc in holders:
+            proc.wait(timeout=30)
+    assert ended == [True]                    # no lane record names the holder, so open itself must have stopped it
     assert seen == ["opening"]
     assert state(folder) == before
 
@@ -137,3 +149,9 @@ def test_long_line_refuses_only_findings_near_it(tmp_path, monkeypatch, capsys):
 
 if __name__ == "__main__":        # it uses pytest's own marks or fixtures
     raise SystemExit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))
+
+
+load_tests = direct_run.loader(globals())
+
+if __name__ == "__main__":
+    unittest.main()

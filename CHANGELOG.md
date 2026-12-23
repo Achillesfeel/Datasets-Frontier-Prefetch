@@ -1,5 +1,107 @@
 # Changelog
 
+## 1.11.3
+
+- **Behaviour change:** `job_packet.py` refuses a source file that holds a lone CR, U+0085, U+2028, U+2029 or a bidi control (U+202A to U+202E, U+2066 to U+2069), because these can show a forged file header or forged numbered lines in packet.md. The error names the character. From 1.10.0 such files were accepted.
+- **Behaviour change:** `lane.py changed` exits 7 with an error, instead of listing files as deleted, when the root is gone or cannot be listed, or when a folder that cannot be listed held files counted at open. `close` still stops the holder and closes the lane, writes a page that says nothing was compared, and exits 7 with counts null.
+- **Behaviour change:** `folder_packet.py` puts each file's text inside a code fence, so a line in a file cannot pass for a packet heading, and it carries on past a file too big for the remaining room instead of stopping there.
+- **Behaviour change:** `lane.py close` writes its page only once the holder is confirmed stopped. A close that fails earlier leaves any earlier page as it was.
+- On Windows, stopping a holder no longer ends an unrelated process whose parent's id was used before by a holder child.
+- The guides, README, benchmark page and earlier change notes were corrected against the code, mostly missing steps, limits and stop conditions.
+- 87 smaller fixes are listed below. They have been run on Windows only.
+
+  <details><summary>The 87 fixes a user can notice</summary>
+
+  - The questions benchmark numbers source lines at LF only, as the packet tools do, so a form feed or similar character in a pinned file no longer turns a correct hit into a miss.
+  - The questions benchmark scores packets with CRLF line ends correctly.
+  - The questions benchmark closes the lane even when lane.py open fails after starting the holder.
+  - The questions benchmark expects the reader packet count that follows from the number of cases instead of a fixed 3.
+  - When lane.py close fails, the questions benchmark still prints its measurements with stopped false and close_error, reports the close error on stderr, and exits 1.
+  - bridge.py now exits 4 with "unexpected answer from the holder" instead of a traceback when the holder sends valid JSON of the wrong shape, and find prints nothing from a bad answer.
+  - bridge.py ask --out now replaces the file only after the whole packet is written, so a failed or interrupted write leaves the earlier packet in place.
+  - bridge.py now exits quietly with its normal exit code on Windows when the reader closes the pipe early, instead of printing a traceback.
+  - count.py build on a file system without hard links no longer fails with a raw FileExistsError when two first builds of the same root start together, and a failed marker write no longer leaves an index that refuses every later build.
+  - count.py on Windows now reads each file's size and modified time from the file itself, so a hard link's other name or a file still open by its writer is no longer counted with stale values; counting is somewhat slower.
+  - count.py no longer hashes a path that became a link, pipe or device after the count; it stays pending like an unreadable file.
+  - count.py build and report on Windows retry for about a second when a scanner or sync client briefly holds files.tsv, hashes.tsv or report.json open.
+  - count.py build rejects --threads values other than auto or a whole number of 1 or more, and negative --seconds, at once with a clear message instead of after the whole count.
+  - count.py report writes report.json through a temporary file, so a full disk or interruption keeps the previous report intact.
+  - A device name with a bad card number, such as cuda:x, dml:first or cuda:-1, is now refused with the 'unknown device ... use auto, cpu, cuda, cuda:N or dml:N' message instead of a bare int() error.
+  - A saved automatic device choice without a card number, such as a bare 'dml', gets the same 'unknown device' message, which now names the device actually chosen.
+  - When the requested card cannot load and the runtime falls back to the processor, the reported device (ran_on) is now 'cpu' instead of the card's name.
+  - Embedding an empty batch now returns an array with the model's vector width instead of width 1, so it stacks with other results.
+  - folder_packet.py now leaves out package and cache folders whatever their letter case, such as Node_Modules or __PYCACHE__.
+  - folder_packet.py on Windows with Python 3.10 or 3.11 now walks cloud-placeholder and deduplicated folders instead of silently dropping them as junctions.
+  - folder_packet.py now counts a UTF-32 file, or binary data that starts with a UTF-16 byte-order mark, as binary instead of pasting NUL characters into the packet.
+  - folder_packet.py no longer labels a file 'whole' when it grew past --head after the folder was scanned; the heading says how many bytes were shown.
+  - folder_packet.py now writes each packet through a uniquely named .packet.<pid>.<random>.tmp file and leaves such files out of the count, so runs sharing an --out-dir no longer collide or change each other's packets.
+  - The holder refuses to start, with a message naming the shard, when a shard's vectors, hashes and texts disagree in length.
+  - A file renamed by case only keeps a single record after a refresh that met an inaccessible folder, on Windows and on case-insensitive macOS volumes.
+  - confirm on a line past the end of a file now says the file has no such line, followed by whether the file changed since it was indexed.
+  - ask with a report that alone exceeds max_bytes returns the code-free packet with "over_limit": true and does not use the card.
+  - Control characters in a file name are shown as \xNN in packet headings, so a file name cannot add forged heading or code lines.
+  - copies no longer says no count index was loaded when one was loaded and holds no duplicates.
+  - On Windows a second holder can no longer bind a port another holder is listening on.
+  - A request with a wrong token and a large body now receives its 403 instead of a connection reset.
+  - A /stop whose reply cannot be delivered still stops the holder.
+  - If the first LIVE.json cannot be written, the holder releases its reservation, index lock and port and leaves no token file behind before ending with the error.
+  - Automatic refreshes and the stalled-card force-shut keep working when holder.log cannot be written.
+  - On stop, the holder's log now says whether LIVE.json was removed, left for another holder, or was already gone, instead of always saying it was removed.
+  - The holder no longer refuses to start with "the index was made with another model" when the same model folder is given as `.`, `..`, a full path, or on Windows with different letter case.
+  - index.py build honours a STOP file whose modified time was rounded down to 2 seconds, as on FAT, exFAT and some network shares.
+  - index.py build no longer ends with a usage error when an old STOP file cannot be removed; it says so, saves and stops at that file.
+  - index.py build closes the index when the scan, loading the model or removing old records fails.
+  - A Ctrl-C that arrives while a batch is being saved is no longer lost when the default interrupt handling is in force.
+  - index.py status no longer fails when a running build renames or removes a file while the folder is being measured.
+  - index.py build refuses negative --seconds, --token-budget and --meter, and --max-tokens below 1, with a usage error.
+  - job_packet.py no longer refuses an accented file name on macOS when --files spells it composed and the disk lists it decomposed, or the reverse.
+  - Two job_packet.py runs that share a new parent folder for --out no longer make the valid run fail when the other run fails and removes that folder, and a failed run still leaves no empty parent behind.
+  - On Linux and macOS, Ctrl-C just after job_packet.py claims --out no longer leaves an empty --out folder that makes the rerun fail.
+  - lane.py no longer fails with a traceback when two commands write LANE.json at the same time.
+  - An interrupted open no longer leaves the opening count's files.tsv or hashes.tsv empty or cut short.
+  - Ctrl+C while lane.py open is starting the holder now stops the holder instead of leaving it running.
+  - lane.py open no longer reports a lane as held when the holder has already ended or its LIVE.json is cut short.
+  - lane.py open reports a count.log or index.log that cannot be written as a JSON error with exit 7.
+  - lane.py open no longer fails after the lane is already recorded as open.
+  - lane.py check accepts paths written as ./a, a//b or a/, and lane.py compare reads them the same way.
+  - lane.py check counts lines at LF only, so a lone CR in a file no longer shifts line numbers.
+  - lane.py check says a file cannot be read, with the reason, instead of saying it is not on disk, when it is there but the read fails.
+  - lane.py check and lane.py compare name the row when a line number is not a whole number.
+  - `lane.py compare` no longer refuses a file whose quote holds a lone carriage return; rows are split at LF only.
+  - `lane.py close` no longer reads a huge VERIFY-REPORT.md with no line end whole into memory; a first line longer than 64 million characters is reported cut at that length.
+  - `lane.py close` no longer refuses its own holder as foreign when LIVE.json and LANE.json spell the same root folder differently.
+  - `lane.py close` refuses a `--page` path that is a folder before asking the holder to stop.
+  - `lane.py close` no longer dies with a traceback when a changed file name cannot be encoded as UTF-8; the name is written to the page with a backslash escape.
+  - meaning_packet.py no longer fails at start-up when no home folder can be found; it runs on keywords, or with a model named by --model-dir or PREFETCH_MODEL_DIR.
+  - meaning_packet.py no longer reads a project file that grew past the size limit or was swapped for a link after the project was scanned.
+  - A file that disappears from the model folder during a run no longer crashes meaning_packet.py, and files ending in .tmp there no longer invalidate the vector cache.
+  - Interrupting meaning_packet.py just after a packet is replaced now restores the earlier main and wide packets together.
+  - A sub-folder of --reports-dir whose name ends in .md is no longer treated as a report, so it no longer causes exit 1.
+  - meaning_packet.py now refuses an empty --model-dir (for example from an unset variable) with exit 2 instead of silently using the default model.
+  - When every model fails to load, the row's note now begins with 'keywords only'.
+  - packet.py no longer reports prose such as `credentials-based` or `secrets_manager` as a secret file that was not opened.
+  - packet.py keeps `:0` in a mention written as `app.py:0`.
+  - packet.py refuses secret names disguised with look-alike letters, such as a long s in `.ssh` or `id_rsa`, instead of copying the file into the packet.
+  - packet.py no longer shows a named file or a test a second time when a test path is a link to it.
+  - packet.py warns when a shown test line had bytes that are not valid UTF-8.
+  - packet.py replaces backticks and line breaks in test file names in packet headings and notes with `?`.
+  - packet.py on Windows retries a refused replace, rewrites a packet mixed by two runs writing at once, and reports an error if it stays mixed.
+  - packet.py --list-file fails the second row with exit code 1 when two outputs differ only in letter case and are one file on a case-ignoring folder.
+  - `prefetch.py`: a response holding a non-finite number (such as 1e999) now becomes one failed row with a clear error instead of a traceback that lost every other row.
+  - `prefetch.py`: a --list-file line is now split at line feeds only, so a jq filter containing a form feed, U+0085, U+2028, U+2029 or \x1c-\x1e is no longer cut in two.
+  - `prefetch.py`: a rate-limited reply with an absurdly long Retry-After number now gives a normal failed row instead of an OverflowError or ValueError row.
+  - `prefetch.py`: read_one called without a deadline now stops waiting on a primary rate-limit hold once 60 seconds of waits are spent, instead of up to 60 seconds per hold.
+  - `questions.py pack --retry` now says "nothing to retry: no needs_context rows" when the earlier check left none, instead of blaming the packet folder.
+  - `questions.py check` no longer rejects a correct citation of code that follows a closed `/* ... */` comment on the same line, or of a Python line that merely starts with a triple-quoted string.
+  - `questions.py check` now reports lines inside PowerShell `<# #>`, Ruby `=begin/=end`, Lua `--[[ ]]` and Haskell `{- -}` block comments as `non_code_citation` instead of `quote_checked`.
+  - `questions.py check` no longer aborts on a results.jsonl line with no answer path or a null packet: that batch is reported `invalid` and every other batch still gets its rows.
+  - An index whose files.jsonl holds bytes that are not valid UTF-8 after a power cut now opens, and the damaged line only means that file is indexed again.
+  - A shard file briefly held open by an antivirus scanner, search indexer or cloud-sync client on Windows no longer aborts the indexing run; the rename is retried for half a second, as the manifest's already was.
+  - After a file-record append through the holder stops part-way, the next record is written on its own line instead of being lost, so a removed file no longer stays in the index.
+  - Opening an index folder with the wrong model or token limit in a process whose earlier save failed no longer discards that earlier save's unsaved chunks and file records.
+
+  </details>
+
 ## 1.11.2
 
 - The example search now uses the graphics card by default. Earlier examples carried `--keywords-only`, which skips it. The scripts are unchanged: `--device auto` still picks the fastest device and falls back to the processor or to keywords.
@@ -9,23 +111,27 @@
 
 ## 1.11.1
 
+- After updating: vector caches for models with other files beside them are rebuilt once, so the first run that uses such a cache embeds everything again and takes longer.
+- On Windows, the holder's token in LIVE.json is protected only by the index folder's access rights, so keep the index where other users cannot read it. The help text now says so.
 - When the prefetch holder is running but does not answer in time, bridge.py now prints "live": true and "busy": true with a note to ask again, still with exit code 3, instead of saying the directory is not live.
-- If `lane.py open` is killed while it waits for the holder, `status` now shows the lane as "opening" and `close` stops the holder and closes the lane, and in `check` a very long line now refuses only the findings next to it, not every finding in that file.
+- If `lane.py open` is killed while it waits for the holder, `status` now shows the lane as "opening". `close` then stops the holder and closes the lane.
+- In `lane.py check`, a line over 64Mi (67,108,864) characters now refuses only the findings next to it, not every finding in that file.
 - If an index build fails partway, for example because the disk is full, it now prints one line saying what failed and that the finished part is saved, and exits with code 1 instead of showing a command-line usage error.
 - `questions.py check` now accepts untouched packets containing a lone carriage return that were packed by an older release, and if a packet still does not match it tells you to pack it again.
-- A third pass settled the fixes a reviewer had sent back and every open review remark. Each code fix has a test that failed before it.
+- 64 smaller fixes are listed below.
 
-  <details><summary>The 65 fixes a user can notice</summary>
+  <details><summary>The 64 fixes a user can notice</summary>
 
-  - `bridge.py ask` now accepts a text that reads like one of its flags after other flags, so a lone last argument is always taken as the text, and the help no longer says that find and ask always reject a text the shell split up.
+  - `bridge.py ask` now takes a lone last argument as the text, even when it looks like a flag: `bridge.py INDEX ask --max-bytes 9000 --out` asks for the text `--out`. The help no longer says that find and ask always reject a text the shell split up.
   - The embedding helper now runs `cuda:N` on CUDA card N and rejects unknown device names with a clear message instead of sending them to DirectML.
-  - Two holders on the same index no longer overwrite each other's LIVE.json or share a temporary file: the newest holder keeps the notice while it is running, and the help text now says that on Windows the token is protected only by the index folder's access rights.
-  - A STOP file created while a build is starting up now stops that build, older ones are removed with a notice, and the meter's times and rates no longer include the scan or other preparation.
-  - On Windows, a failed `lane.py open` no longer waits the full 10 seconds and names an unrelated process it cannot open when that process only lists a reused process id as its parent.
+  - Two holders on the same index no longer overwrite each other's LIVE.json or share a temporary file. The newest holder keeps the notice while it runs.
+  - A STOP file created while a build is starting up now stops that build. A STOP file left from an earlier run is removed with a notice.
+  - The meter's times and rates no longer include the scan or other preparation.
+  - On Windows, a failed `lane.py open` no longer waits 10 seconds or names an unrelated process. This happened when another process, one that `lane.py` cannot open, listed a reused process id as its parent.
   - The disk check in `lane.py check` now applies every secret-name rule to the resolved path, does not hang on a pipe swapped in before the open, and refuses a needed line over 64Mi (67,108,864) characters instead of loading it whole.
   - `lane.py check` now reads the remaining findings from disk once the holder stops answering, and no longer uses a holder whose LIVE.json names a different root.
   - A meaning packet run without --wide-bytes now says in the row's note when a wide packet from an earlier run was left in place and may be out of date.
-  - A file that cannot be read no longer stops the whole packet: a file the brief names is listed under "Not included" with the reason, and a test file is skipped.
+  - A file that cannot be read, for example because of its permissions or its folder's, no longer stops the whole packet: a file the brief names is listed under "Not included" with the reason, and a test file is skipped.
   - An empty PREFETCH.md left by an interrupted write no longer makes later packet.py runs refuse to replace it.
   - Prefetch now applies a stated Retry-After to the whole batch, never retries before it ends, returns GitHub's error at once when the wait does not fit, and retries after a short backoff when the stated wait is 0.
   - Grouped questions now show a stray carriage return inside a packet line as a space, so it can no longer start a new line or forge a code section.
@@ -45,7 +151,6 @@
   - On Linux and macOS, meaning_packet.py --reports-dir now also picks up reports with an upper-case or mixed-case .md suffix, skips macOS ._ files, says when the folder cannot be listed, and on macOS refuses report names that differ only in Unicode form.
   - A path that goes through `..namedfork` is now refused when the name before it looks like a secret, such as `.env/..namedfork/data`.
   - packet.py now finds a file by name when the brief's spelling differs from the disk only in letter case or Unicode form, while an exact spelling still wins and bare prose labels are still ignored.
-  - A file that cannot be read because of its permissions, or its folder's, no longer fails the whole packet: if the brief names it, it is listed under "Not included" with the reason.
   - When gh is not found, the error now says that only absolute PATH folders were searched, shows that PATH and explains how to fix it.
   - questions.py now stops with a clear message that it needs Python 3.9 or newer, instead of a traceback on older versions.
   - The prefetch guide now says to stop when every GitHub read in a batch fails and to run `gh auth status` before retrying.
@@ -59,14 +164,13 @@
   - The packet header now says that items it could not list or measure are missing from the tree, file counts and contents but are counted as unreadable in the last line.
   - A refresh now always stops with an error and keeps the index when the project folder cannot be reached, even if the walk reported no inaccessible folder.
   - A file not yet indexed is now refused when its folder is on the skip list under a name with capital letters.
-  - A stopping holder now leaves LIVE.json in place when it cannot read whose notice it is, and a normal stop reports that it could not be removed.
+  - A stopping holder now leaves LIVE.json in place when it cannot tell which holder wrote it. If a normal stop cannot remove LIVE.json, it now says so.
   - The build help and the script description now say that --meter 0 turns the periodic meter off.
   - When some files cannot be indexed, build now prints the final meter line and the summary, then exits with code 1 and a message giving the number of failed files and the first error, instead of a traceback or a usage error.
   - Reading LANE.json or LIVE.json now retries for about a second when access is denied, so a healthy lane or holder is no longer reported as damaged while its note is being replaced.
   - When a failed or interrupted open has confirmed that its holder ended, it also removes a damaged LIVE.json, so the next open is not refused because of it.
   - The closing page and the output of close now show the first line of a VERIFY-REPORT.md correctly when it was saved as UTF-16 or UTF-8 with a byte order mark, as Windows PowerShell 5.1 does.
   - The vector cache now checks the content of every file beside the model, so replaced weights never reuse old vectors and a changed file time alone no longer discards the cache.
-  - Existing vector caches for models with other files beside them are rebuilt once after this update.
   - The saved device choice is timed again when the list of available devices changes, so a newly installed graphics runtime is tried without --probe; existing saved choices are timed again once.
   - On Windows with Python 3.9, a relative --vector-cache folder that does not exist yet is now refused when it lies inside the project.
   - The bare word `deploy_key` in a brief is no longer reported as a secret file; it still counts with a folder or a line number.
@@ -87,14 +191,14 @@
 
 ## 1.11.0
 
-- **Behaviour change:** an index folder now accepts one writing process at a time; a second process that tries to write it stops with a clear error and a non-zero exit instead of overwriting shards or the manifest (a new empty writer.lock file appears in the folder).
+- **Behaviour change:** only one process can write an index folder at a time. A second writer stops with "FOLDER is being written by another process; wait for it to end or use another folder" and exit code 1; it no longer overwrites shards or the manifest. The lock is on a new empty `writer.lock` file in the folder. The system releases it when the writer ends, so a `writer.lock` left after a crash does not block the next build and need not be deleted.
 - **Behaviour change:** `index.py build` now refuses with exit code 3, naming the paths, when a folder under ROOT cannot be listed or a file cannot be measured, instead of silently removing those files from the index.
-- **Behaviour change:** `count.py report` groups by folder only. At `--depth 2` a file such as `src/a.py` had a row of its own, and two copies in one folder counted as copies outside it. The keys and numbers in `report.json` change, so an older report does not compare with a new one. Files at the top of the tree are under `.`.
+- **Behaviour change:** `count.py report` groups by folder only, so the keys and numbers in `report.json` change. Do not compare a report made before 1.11.0 with a new one. Files at the top of the tree are under `.`. Before, at `--depth 2`, a file such as `src/a.py` had a row of its own, so two identical files in one folder were counted under "copy also outside" instead of "copy inside".
 - **Behaviour change:** `packet.py --list-file` exits 2 before writing anything when two briefs would write one packet, and names both. The second used to replace the first while both rows said `ok`.
 - `lane.py changed --no-refresh` lists the changes without asking the holder to re-read the edited files first. With 200 edited files the refresh was 1.9 of 1.97 seconds. The default is unchanged.
 - **Behaviour change:** a quote that is part of a comma number is never confirmed. `12` and `500` used to pass against `12,500`. A list written without spaces, such as `80,443`, looks the same, so quote it whole.
 - **Behaviour change:** `count.py build` counts online-only OneDrive, Dropbox and iCloud files with their size and never opens them, because a read downloads them. It says how many were left unchecked. On Linux it does not walk `/proc` or `/sys` unless one is the root itself.
-- A second review, one builder and one reviewer for each finding, fixed 169 more faults in the code, the guides, the way the two tools meet, and running on Linux and macOS. Each code fix has a test that failed before it. The Linux and macOS cases were simulated on Windows, not run there.
+- 169 more faults fixed in the code, the guides, the way Prefetch works with Bare Agents, and Linux and macOS support. Each code fix has a test that failed before it. The Linux and macOS fixes were simulated on Windows and never run on Linux or macOS.
 
   <details><summary>The 140 other fixes a user can notice</summary>
 
@@ -122,7 +226,7 @@
   - The holder now maps a path typed in a different case or Unicode form to the disk's own spelling on case-insensitive macOS volumes, so a file no longer gets a second index record.
   - The holder now caches the list of permitted chunks until a file changes even when there are at most 2000 of them but they are too large to keep in full, so repeated /chunks calls no longer walk every hash under the lock.
   - The holder now reads and drops the body of a /chunks-many batch it refuses as too large, so the client receives the 400 "the batch is too large" reply instead of a connection reset.
-  - The holder now sends each reply's headers and body in a single socket write, so the body is no longer a second small send that Nagle's algorithm can hold back.
+  - The holder now sends each reply's headers and body in one socket write, so a reply no longer arrives late because its body was a second small send that Nagle's algorithm held back. The delay was not timed.
   - Stopping the holder now waits for a write to the SSD copy that is still running, however long it takes, instead of closing the index underneath it after 30 seconds.
   - A holder stopped on purpose now exits 0 even when LIVE.json cannot be removed (for example while another process has it open on Windows), so `holder.py keep` no longer starts it again.
   - `holder.py keep` now exits with code 2 (CANNOT_START) instead of 1 when its pre-start check finds a mistake every start would repeat, such as a missing model folder or a malformed manifest.
@@ -142,7 +246,7 @@
   - A file whose name or text cannot be encoded as UTF-8 no longer stops a report's packet from being built; the offending characters are shown as ? in the packet.
   - The device probe now times with a high-resolution monotonic clock over 32 sample rows and credits each device with the rows it actually computed, so the fastest device is no longer chosen by clock noise or understated for graphics cards.
   - Device auto-selection now times every DirectML adapter, so a built-in graphics chip that cannot run the model no longer hides the real card listed after it.
-  - Meaning ranking now scores all chunks with one matrix product per model and report instead of one numpy dot product per chunk, which removes tens of seconds of overhead on large projects.
+  - Meaning ranking now scores all chunks with one matrix product per model and report instead of one numpy dot product per chunk, which makes ranking faster on projects with many chunks. No timing was recorded.
   - With --wide-bytes, a report whose main packet cannot be replaced now gets its previous wide packet put back, so a failed row no longer leaves a new wide packet beside the old main one.
   - When a report fails, meaning_packet.py now removes the meaning packets an earlier run left at that report's output paths, so a failed row never leaves an out-of-date packet behind.
   - With --live-index, reports that lie inside --root are no longer ranked into their own packets, matching the non-live path.
@@ -171,13 +275,12 @@
   - Closing an index now still saves the manifest and finished file records when the final part-shard write fails, and a failed close can be retried.
   - `bridge.py ask --out FILE` now writes the packet on Python 3.8 and 3.9 instead of crashing with a TypeError.
   - bridge.py no longer prints a BrokenPipeError traceback or exits 1 or 120 when the reader closes the pipe early (for example `| head`); it exits quietly with its documented code.
-  - The one-build-per-index lock now works on NFS under Linux, where the marker must be opened for writing before an exclusive lock can be taken.
+  - The one-build-per-index lock now opens the marker for writing before it takes the exclusive lock, as NFS under Linux requires. Simulated on Windows; not run on NFS.
   - count.py build no longer opens files that macOS has evicted to iCloud (dataless), so hashing does not download them; they stay counted and are left as pending hashes.
   - count.py build now adds "unreadable: N" to its final line when files could be listed but not opened, so a pending-hash count that never reaches zero is explained.
   - folder_packet.py now fails the row (ok: false, exit 1) when the folder itself cannot be listed, instead of writing an empty packet and reporting success.
   - folder_packet.py no longer counts macOS AppleDouble `._name` metadata twins as text files or as binary skips; they still count toward the folder's file and MB totals.
-  - folder_packet.py now exits with "folder_packet.py needs Python 3.10 or later" on an older Python instead of failing with an unexplained TypeError.
-  - folder_packet.py no longer crashes with a TypeError on Python 3.9 (the python3 that macOS ships) when writing the packet.
+  - folder_packet.py needs Python 3.10 or later. On an older Python, such as the 3.9 that macOS ships, it now exits with "folder_packet.py needs Python 3.10 or later" instead of failing with a TypeError.
   - folder_packet.py no longer stops with a traceback on Python 3.10-3.12 when a folder argument or --out-dir is a symlink loop; the looping folder now gets one failed row and the other folders are still packed.
   - The holder no longer waits about a second before reporting a permission error when replacing a file on Linux or macOS; the retry now applies only on Windows, where it is needed.
   - The holder now refuses a looping symlink with its normal answer instead of raising RuntimeError on Python 3.12 and earlier.
@@ -217,7 +320,7 @@
   - `questions.py pack` now finds packets whose `.md` extension is upper- or mixed-case on Linux and macOS as it already did on Windows, and ignores macOS `._*` AppleDouble sidecar files instead of aborting on them.
   - `questions.py pack` no longer fails with a TypeError on Python 3.9 (such as the stock macOS python3), because the batch input is now written as UTF-8 bytes instead of using the `newline=` argument added to `Path.write_text` in Python 3.10.
   - Reservation.append() no longer crashes with AttributeError on Linux and macOS (or when the append handle could not be reserved); it now appends the record to the file without a lock.
-  - On macOS, shard and manifest writes now use F_FULLFSYNC (falling back to fsync where it is unavailable) so a power cut after a merge cannot lose vectors the manifest lists.
+  - On macOS, shard and manifest writes now use F_FULLFSYNC, so a power cut after a merge does not lose vectors the manifest lists. Where F_FULLFSYNC is unavailable they use fsync, which does not give that guarantee.
   - The plugin description now says that keeping a project in RAM needs an optional local model and its runtime.
   - README: the first step now gives the clone command and says when to type `python3` in place of `python`.
   - The skill page says the paths in its example commands are placeholders and asks for full paths.
@@ -246,9 +349,9 @@
 
 - Number packet lines as git does: a form feed, `\x1c` to `\x1e`, `\x85`, U+2028 or U+2029 inside a line no longer shifts later line numbers. Packets, the grouped check and the live index now agree. A file that ends lines with a lone CR is one line.
 - A report that matches no keyword in the project gets a `no_match` row and no packet, with or without `--code-first`. It used to get an ordinary packet of unrelated code.
-- Fill a packet's left-over space with later ranked chunks that fit. On 24 fixed questions the target line was in 13, 19 and 22 packets at 4,000, 8,000 and 24,000 bytes. Before this change it was in 12, 18 and 22.
-- `questions.py check` gives `non_code_citation` and exit 1 when a quote is a test, manual, comment or docstring line. `#` counts as a comment only in hash-comment languages. A decisive line over 240 characters can be checked.
-- The live index: `/refresh` waits for a running refresh and then runs its own; a failing tick no longer kills the keeper threads, and status shows `keeper_error` and `last_refresh_age_seconds`; a second re-index of one file adds no duplicate rows; refresh skips `.git`, `node_modules` and the other skipped folders instead of walking them; `lane.py close` no longer re-embeds before stopping.
+- Fill a packet's left-over space with later ranked chunks that fit. On 24 fixed questions the target line was in 13, 19 and 22 of 24 packets at 4,000, 8,000 and 24,000 bytes. Before this change it was in 12, 18 and 22, so the gain is one packet at each of the two smaller sizes and none at the largest. The 24 questions are not in this repository, whose benchmark has twelve, so the figures cannot be rerun from it.
+- `questions.py check` gives `non_code_citation` and exit 1 when a quote is a test, manual, comment or docstring line. `#` counts as a comment only in hash-comment languages. A quoted line over 240 characters can be checked.
+- The live index: `/refresh` waits for a running refresh and then runs its own. A failed automatic refresh no longer ends the holder's background threads, and status shows `keeper_error` and `last_refresh_age_seconds`. A second re-index of one file adds no duplicate rows. Refresh skips `.git`, `node_modules` and the other skipped folders instead of walking them. `lane.py close` no longer re-embeds before stopping.
 - `prefetch.py` refuses `{owner}`-style placeholders before `gh` runs, and its default overall deadline is 110 seconds so it ends inside a 120 second tool limit.
 - `lane.py open` that gives up on the holder, or is interrupted, now stops the holder itself and not only its `keep` parent. `why_not_held` says it was stopped only when every process is confirmed gone, and names any that is not.
 - A kill while the index is being saved no longer leaves a file marked done without its vectors: `manifest.json` is written before `files.jsonl`. Loading an index already damaged this way drops those records so the files are indexed again, and a leftover shard file no longer blocks a reserved holder from saving.
@@ -256,7 +359,7 @@
 - Meaning packets show each source line once, with or without `--code-first`. Overlapping chunks used to repeat their 10 shared lines, and the freed space now goes to later ranked chunks, from the local ranking and from `--live-index` alike.
 - When a GitHub rate limit is spent, `prefetch.py` asks `gh` for the reset time and shares the answer across workers. After three lookups that fail or show nothing spent, it stops asking. It waits only if the reset fits inside `--deadline`. Otherwise it stops at once, names the reset time in UTC and marks rows still queued `Not requested.` A secondary limit waits 60 seconds once if that fits. A spent search limit does not stop ordinary reads. Before this release it slept 2, 4 and 8 seconds on every read.
 - `meaning_packet.py` no longer embeds the project for a report that cannot get a packet (empty, protected output or too long). New opt-in `--vector-cache DIR` keeps vectors between one-off runs and embeds only new, changed or moved chunks. An empty `DIR`, or one inside the project, is refused with exit 2. In a measured second run it embedded 2 texts in place of 372 and wrote identical packets.
-- A small reindex no longer copies the whole vector matrix while holding the lock: the array keeps spare rows and grows outside the lock. Sixteen small trailing shards are merged into one, so repeated small reindexes stop piling up shard files. The new shards and the manifest are flushed to the disk before the old files are removed.
+- A small reindex no longer copies the whole vector matrix while holding the lock: the array keeps spare rows and grows outside the lock. Once 16 shards of fewer than 2,048 rows each stand at the end of the index, they are merged into larger ones, so repeated small reindexes stop piling up shard files. The new shards and the manifest are flushed to the disk before the old files are removed.
 - `prefetch.py --paginate` without `--jq` returns object pages, such as `actions/runs`, as a list of pages even when there is only one. One page used to come back as a bare object.
 - The GitHub guide runs a batch directly. The separate login check and two trial reads before it are gone.
 - The full guide's GitHub example reads pull request states, and points to local Git for commit metadata already in a clone.
@@ -293,7 +396,7 @@
   - `LIVE.json` is created readable by its owner only (POSIX), and cannot reappear after a force-shut.
   - `copies` says when the count index has no current hash of the file.
   - The size limit of a batch answer counts bytes, not characters.
-  - Faster holder: large refreshes collect new chunks in linear time, large projects keep their chunk list between questions, and word counts survive an edit.
+  - Holder: large refreshes collect new chunks in linear time. Large projects keep their chunk list between questions. Word counts survive an edit. None of the three was timed.
   - `lane.py close` reports an unwritable page or a damaged `LIVE.json` as JSON with exit 7, and refuses a foreign holder before it walks the root or writes the page.
   - `lane.py close` checks on Windows that the holder process has gone even when `LIVE.json` is already absent, and is not misled by a reused process id.
   - `lane.py close` says at once when the holder is dead and only its notice is left (still exit 7), instead of waiting 60 seconds, and returns about 0.3 s sooner after a normal stop.
@@ -312,7 +415,7 @@
   - With a model, chunks that share no word with the report no longer gain rank from their place in the file order.
   - Keyword ranking reads words in any alphabet, not only A to Z, and splits words about 1.7 times faster.
   - Without `--code-first`, a report whose words match only after an ending is removed is now a `no_match` row, not a packet in file order.
-  - On the processor, a question is embedded alone, without empty rows (1.03 s to 0.011 s with bge-small, same vectors).
+  - On the CPU, a one-off run embeds a question alone, without empty rows (1.03 s to 0.011 s with bge-small, same vectors).
   - Packets are written whole or not at all, and a failed row leaves no new main packet.
   - This run's reports and earlier meaning packets inside the project are no longer searched as code in a one-off run.
   - An interrupted run leaves no partial vector cache file.
@@ -325,7 +428,7 @@
   - A prose label such as `Step:2` no longer makes a batch list the whole root again.
   - A long run of `#`, `{}` or similar in a brief no longer hangs `packet.py`.
   - `packet.py` refuses to write a packet over the brief it was built from.
-  - An interrupted or failed packet write normally leaves the earlier packet whole.
+  - An interrupted or failed packet write leaves the earlier packet whole, except when the folder takes no new file or, on Windows, a reader holds the earlier packet open. `packet.py` then rewrites the packet in place, and an interrupted write can leave it empty or cut short.
   - A link that leads back to itself is reported as not found and no longer stops the batch.
   - A raw U+2028, U+2029 or U+0085 inside a JSON string no longer breaks a list-file line.
   - Quote checks no longer accept `1,000` inside `1,000,000`, `000` inside `1,000`, `3.` inside `3.5` or `.5` inside `1.5`.
@@ -343,8 +446,8 @@
   - `index.py status` and `index.py --help` no longer load the embedding, saving, counting and chunking modules they do not use.
   - Building an index that is already up to date no longer loads the embedding model, and the scan line then shows the card as "not loaded".
   - A stopped index build now exits without reading the files still queued in the current batch.
-  - Index builds now save and stop with an error instead of hanging when the file reader fails (including with --readers 0), and --meter 0 turns off the periodic meter lines instead of flooding the output.
-  - index.py build now obeys --seconds and STOP while waiting for files, clears a leftover STOP file at the start, indexes the remaining files when one cannot be cut and names that file, and rejects --readers below 1 before loading the model.
+  - Index builds save and stop with an error when the file reader fails. They used to hang. `--meter 0` turns off the meter lines, which used to flood the output.
+  - `index.py build` now obeys `--seconds` and `STOP` while waiting for files, clears a leftover `STOP` file at the start, indexes the remaining files when one cannot be cut and names that file, and rejects `--readers` below 1 before loading the model.
   - Opening an index now reads its file journal line by line instead of holding the whole journal in memory twice.
   - Restarting after a kill that cut off the last line of files.jsonl no longer loses the first record written afterwards.
   - A chunk whose text contains a lone surrogate is now saved with the rest of the index instead of stopping every later save in the run.

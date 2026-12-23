@@ -54,13 +54,22 @@ def test_h099_too_large_batch_gets_400(tmp_path, monkeypatch):
     monkeypatch.setattr(holder.mp, "BATCH_BYTES", 1000)
     a = argparse.Namespace(root=str(tmp_path), index=str(tmp_path), model="m", count=None, every=0, ram_mb=3000,
                            port=0, gpu_idle=0, card_timeout=60, reserve=False)
-    thread = threading.Thread(target=holder.start, args=(a,), daemon=True)
+    errors = []
+
+    def run():
+        try:
+            holder.start(a)
+        except BaseException as exc:          # shown below: without it the failure reads as a missing file
+            errors.append(repr(exc))
+
+    thread = threading.Thread(target=run, daemon=True)
     thread.start()
     live = tmp_path / "LIVE.json"
     for _ in range(200):
-        if live.exists():
+        if live.exists() or errors:
             break
         time.sleep(0.05)
+    assert live.exists(), f"the holder's notice was not published: {errors}"
     info = json.loads(live.read_text(encoding="utf-8"))
     try:
         try:

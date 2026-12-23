@@ -4,6 +4,7 @@ No model and no graphics card. Every lane here is opened with --model pointing a
 missing and the lane is held by the count alone (the path a machine without the packages takes). The holder path
 is tested only through a small stand-in that answers /confirm on 127.0.0.1, as test_bridge_output.py does.
 """
+import ast
 import contextlib
 import importlib.util
 import io
@@ -38,6 +39,25 @@ def run(*argv):
 def write(path, body):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(body, encoding="utf-8", newline="\n")
+
+
+OWN = {"bridge", "count", "meaning_packet", "packet"}      # lane.py's neighbours that need the standard library only
+
+
+def outside_imports(source):
+    """The modules this source imports that are neither the standard library nor in OWN, in order. Read from the
+    syntax, so `from x import y`, `import a, x` and import_module("x") are seen and a comment is not."""
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            found.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            found.append(node.module or ".")                # a relative import is not the standard library either
+        elif (isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", "")) in ("import_module", "__import__")
+              and node.args):
+            found.append(node.args[0].value if isinstance(node.args[0], ast.Constant) else "a computed name")
+    tops = [str(name).split(".")[0] for name in found]
+    return [top for top in tops if top not in sys.stdlib_module_names and top not in OWN]
 
 
 def touch_later(path):
@@ -159,6 +179,7 @@ class CheckTests(LaneBase):
         self.open()
         f = self.findings([("src/app.py", 2, '"return \'here\'"'), ("src/app.py", 2, "return 'there'"),
                            ("data/settings.json", 1, '"a": 1'), ("src/app.py", 1, "the end"), ("../outside.txt", 1, "x")])
+        write(Path(self.tmp.name) / "outside.txt", "x\n")     # it is there and has the words: only the refusal says no
         out_file = Path(self.tmp.name) / "checked.tsv"
         code, out = run("check", self.lane, f, "--out", out_file)
         self.assertEqual(code, lane.EXIT_NOT_CONFIRMED, out)
@@ -167,6 +188,7 @@ class CheckTests(LaneBase):
                                     ("data/settings.json", "CONFIRMED", True), ("src/app.py", "CONFIRMED", False),
                                     ("../outside.txt", "NOT CONFIRMED", False)])
         self.assertTrue(all(r["how"] == "disk" for r in out["results"][:4]))
+        self.assertIn("refused", out["results"][4]["note"])
         rows = [line.split("\t") for line in out_file.read_text(encoding="utf-8").splitlines() if not line.startswith("#")]
         self.assertEqual(len(rows), 5)
         self.assertEqual(rows[0][:4], ["src/app.py", "2", "CONFIRMED", "yes"])
@@ -180,11 +202,12 @@ class CheckTests(LaneBase):
 
     def test_check_goes_through_the_holder_when_it_is_live(self):
         self.open()
-        asked = []
+        asked, tokens = [], []
 
         class StandIn(BaseHTTPRequestHandler):
             def do_POST(self):
                 asked.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                tokens.append(self.headers["X-Token"])
                 body = json.dumps({"confirmed": True, "on_that_exact_line": True, "found": True, "note": "held"}).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
@@ -206,6 +229,7 @@ class CheckTests(LaneBase):
             server.server_close()
         self.assertEqual(code, 0, out)
         self.assertEqual(asked, [("/confirm", {"path": "src/app.py", "line": 9, "quote": "only the stand-in says so"})])
+        self.assertEqual(tokens, ["t"])                       # the real holder refuses a request without LIVE.json's token
         self.assertEqual(out["results"][0]["how"], "holder")
 
 
@@ -234,7 +258,9 @@ class CompareTests(LaneBase):
     def test_two_findings_files(self):
         a = self.rows("a.tsv", [("x.py", "3", "some words")])
         b = self.rows("b.tsv", [("x.py", "3", '"some   words"')])
-        self.assertEqual(run("compare", a, b)[0], 0)
+        code, out = run("compare", a, b)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["counts"], {"agree": 1, "differ": 0, "only_a": 0, "only_b": 0})   # matched, not passed over
 
 
 class CloseTests(LaneBase):
@@ -297,9 +323,7 @@ class NoNamesTests(unittest.TestCase):
             self.assertNotIn(bad, text)
 
     def test_lane_py_uses_the_standard_library_only(self):
-        text = (scripts / "lane.py").read_text(encoding="utf-8")
-        for bad in ("import numpy", "import onnxruntime", "import tokenizers", "import holder", "import embed"):
-            self.assertNotIn(bad, text)
+        self.assertEqual(outside_imports((scripts / "lane.py").read_text(encoding="utf-8")), [])
 
 
 if __name__ == "__main__":

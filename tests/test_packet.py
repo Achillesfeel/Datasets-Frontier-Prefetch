@@ -486,6 +486,7 @@ class Secrets(Lab):
         self.assertEqual(code, 0, err)
         self.assertNotIn("TOPSECRET", body)
         self.assertEqual(rows[0]["files"], ["ok.py"])
+        self.assertIn("ok.py", opened)          # the spy is on the read path packet.py uses
         skipped = section(body, "Not included")
         for name in SECRET_NAMES:
             with self.subTest(name=name):
@@ -516,6 +517,7 @@ class SecretsReview(Lab):
         self.assertEqual(code, 0, err)
         self.assertNotIn("TOPSECRET", body)
         self.assertEqual(rows[0]["files"], ["ok.py"])
+        self.assertIn("ok.py", opened)          # the spy is on the read path packet.py uses
         skipped = section(body, "Not included")
         for name in MORE_SECRET_NAMES:
             with self.subTest(name=name):
@@ -559,10 +561,20 @@ class ShellLine(Lab):
 
     def test_the_line_counts_towards_the_size_limit(self):
         make(self.root, {"big.py": lines(400)})
+        args = ("big.py:200\n", "--span", "12")  # the narrowest span, so a limit can only drop the excerpt
         with unittest.mock.patch.object(packet, "on_windows", return_value=True):
-            code, rows, err, body = self.build("big.py:200\n", "--max-bytes", "1200")
-        self.assertEqual(code, 0, err)
-        self.assertLessEqual(len(body.encode("utf-8")), 1200)
+            code, rows, err, full = self.build(*args)
+            size = len(full.encode("utf-8"))
+            (self.job / "PREFETCH.md").unlink()
+            # The limit is the exact size: a packet that got the line after the size check would be over it.
+            code, rows, err, body = self.build(*args, "--max-bytes", str(size))
+            self.assertEqual((code, rows[0]["files"], rows[0]["dropped"]), (0, ["big.py"], []), err)
+            self.assertEqual(len(body.encode("utf-8")), size)
+            self.assertIn("forward slashes", body)
+            (self.job / "PREFETCH.md").unlink()
+            code, rows, err, body = self.build(*args, "--max-bytes", str(size - 1))  # one byte less and it is binding
+        self.assertEqual((code, rows[0]["files"]), (0, []), err)
+        self.assertLessEqual(len(body.encode("utf-8")), size - 1)
         self.assertIn("forward slashes", body)
 
 
@@ -710,6 +722,8 @@ class InsideTheRoot(Lab):
 
     def test_an_absolute_path_is_refused_and_its_drive_letter_is_not_a_line(self):
         absolute = str(self.tmp / "outside" / "job.py")
+        if re.search(r"\s", absolute):  # a mention ends at a space; the literal C:\ case is in the review file
+            self.skipTest("the temporary folder has a space in its path")
         code, rows, err, body = self.build(f"ok.py and {absolute}:12\n")
         self.assertEqual(code, 0, err)
         self.assertNotIn("OUTSIDE", body)

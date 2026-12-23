@@ -60,8 +60,11 @@ def test_x175_reports_folder_on_posix(tmp_path, monkeypatch, capsys):
     assert (code, rows) == (0, ["notes.md"]) and "cannot list" in err
     composed = put("a/caf\u00e9.md")
     put("b/cafe\u0301.md")
+    twins = ("--report", composed, "--reports-dir", str(tmp_path / "b"))
+    assert run(*twins)[0] == 0                        # off macOS the two spellings are two names
     monkeypatch.setattr(sys, "platform", "darwin")
-    assert run("--report", composed, "--reports-dir", str(tmp_path / "b"))[0] == 2
+    code, _, err = run(*twins)
+    assert code == 2 and "report names must be distinct" in err
 
 
 load_tests = direct_run.loader(globals())

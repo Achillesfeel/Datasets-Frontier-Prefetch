@@ -24,8 +24,9 @@ with unittest.mock.patch.dict(sys.modules, stubs):
     spec.loader.exec_module(index)
 
 
-def test_f157_build_stops_while_starved_and_next_build_carries_on(tmp_path, monkeypatch, capsys):
-    out, names, added, got = tmp_path / "index", ["good.py", "bad.py", "last.py"], [], {}
+def build_runner(tmp_path, monkeypatch):
+    """A build over three small files with a stand-in card and saver. Returns (run, names, index folder)."""
+    out, names, added = tmp_path / "index", ["good.py", "bad.py", "last.py"], []
     out.mkdir()
     for name in names:
         (tmp_path / name).write_text(name, encoding="utf-8")
@@ -49,30 +50,48 @@ def test_f157_build_stops_while_starved_and_next_build_carries_on(tmp_path, monk
             error = "cannot cut" if "cannot cut" in str(exc) else str(exc)
         held.set()
         return list(added), error
+    return run, names, out
+
+
+def test_f157_build_ends_at_its_seconds_limit_while_starved(tmp_path, monkeypatch, capsys):
+    run, names, out = build_runner(tmp_path, monkeypatch)
+    assert run(lambda text, held: held.wait(3) and None, seconds=0.2) == ([], None)
+    assert capsys.readouterr().out.count("limited by") == 1
+
+
+def test_f157_build_stops_while_starved_and_next_build_carries_on(tmp_path, monkeypatch):
+    run, names, out = build_runner(tmp_path, monkeypatch)
 
     def stop_late(text, held):
         held.wait(0.3)                                # build is waiting on the empty queue by now
         (out / "STOP").touch()
         held.wait(3)
 
+    assert run(stop_late) == ([], None)
+    assert run(lambda text, held: None) == (names, None)
+
+
+def test_f157_file_that_cannot_be_cut_is_named_and_the_rest_are_kept(tmp_path, monkeypatch, capsys):
+    run, names, out = build_runner(tmp_path, monkeypatch)
+
     def cut_fails(text, held):
         if text == "bad.py":
             raise ValueError("cannot cut")
 
-    got["seconds"] = run(lambda text, held: held.wait(3) and None, seconds=0.2)
-    got["meter lines"] = capsys.readouterr().out.count("limited by")
-    got["stop"] = run(stop_late)
-    got["after stop"] = run(lambda text, held: None)
-    got["bad file"] = run(cut_fails)
-    got["named"] = "bad.py" in capsys.readouterr().err
-    monkeypatch.setattr(index, "build", lambda a: got.update(readers="build ran"))
+    assert run(cut_fails) == (["good.py", "last.py"], "cannot cut")
+    assert "bad.py" in capsys.readouterr().err
+
+
+def test_f157_readers_0_is_refused_before_any_build(monkeypatch, capsys):
+    ran = []
+    monkeypatch.setattr(index, "build", lambda a: ran.append("build ran"))
     monkeypatch.setattr(sys, "argv", ["index.py", "build", "r", "i", "--model", "m", "--readers", "0"])
     try:
         index.main()
+        code = None
     except SystemExit as exc:
-        got["readers"] = exc.code
-    assert got == {"seconds": ([], None), "meter lines": 1, "stop": ([], None), "after stop": (names, None),
-                   "bad file": (["good.py", "last.py"], "cannot cut"), "named": True, "readers": 2}
+        code = exc.code
+    assert (code, ran) == (2, [])
 
 
 load_tests = direct_run.loader(globals())

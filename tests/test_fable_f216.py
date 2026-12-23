@@ -27,16 +27,18 @@ FAKE_GH = (
 
 def test_f216_paginate_stops_gh_at_max_bytes(tmp_path, monkeypatch):
     log = tmp_path / "pages.log"
-    real_popen = subprocess.Popen
+    real_popen, started = subprocess.Popen, []
 
     def fake_popen(command, **kwargs):
         assert "--paginate" in command
-        return real_popen([sys.executable, "-c", FAKE_GH, str(log)], **kwargs)
+        started.append(real_popen([sys.executable, "-c", FAKE_GH, str(log)], **kwargs))
+        return started[-1]
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     row = batch.read_one("gh", "repos/org/project/issues", None, max_bytes=2500, paginate=True,
                          deadline_at=time.monotonic() + 60)
-    time.sleep(0.2)  # a process that was not killed would still be writing pages
+    # the fault: gh was left running after the cap, still asking for pages
+    assert [proc.poll() is not None for proc in started] == [True], "gh was still running when read_one returned"
     pages = len(log.read_text())
     assert row["ok"] is False and row["exit"] == 1
     assert "exceeds --max-bytes 2500" in row["error"]

@@ -18,8 +18,10 @@ or its reply is not whole JSON, 3 also when the holder is still working and did 
 "live": true, "busy": true: ask again, do not start a second holder), 4 when the holder refused or gave an answer this cannot read. Put quotes around the text of find and ask: if the shell splits it, a word in it that
 reads like a flag can be taken as one.
 """
+import errno
 import json
 import os
+import shutil
 import socket
 import sys
 from pathlib import Path
@@ -136,31 +138,46 @@ def main(argv):
     try:
         if verb == "confirm":
             out = call(index, "/confirm", {"path": rest[0], "line": rest[1], "quote": rest[2]})
-            print(("CONFIRMED" if out.get("confirmed") else "NOT CONFIRMED") + (" on that exact line" if out.get("on_that_exact_line") else "")
-                  + f": {out.get('note', '')}")
-            for n, s in out.get("lines", []):
-                print(f"{n:5}  {s}")
+            print("\n".join([("CONFIRMED" if out.get("confirmed") else "NOT CONFIRMED") + (" on that exact line" if out.get("on_that_exact_line") else "")
+                             + f": {out.get('note', '')}"] + [f"{n:5}  {s}" for n, s in out.get("lines", [])]))
             return 0
         if verb == "lines":
             out = call(index, "/lines", {"path": rest[0], "first": rest[1], "last": rest[2]})
-            print(f"{rest[0]}: {out.get('note', '')}")
-            for n, s in out.get("lines", []):
-                print(f"{n:5}  {s}")
+            print("\n".join([f"{rest[0]}: {out.get('note', '')}"] + [f"{n:5}  {s}" for n, s in out.get("lines", [])]))
             return 0
         if verb == "find":
             out = call(index, "/find", {"text": rest[0], "limit": opt["--limit"]})
-            print(f"{out['places_in_all']} places in all; showing {len(out['shown'])} distinct")
+            shown = [f"{out['places_in_all']} places in all; showing {len(out['shown'])} distinct"]
             for h in out["shown"]:
-                print(f"{h['path']}:{h['line']}  {h['text']}" + (f"   ({h['identical_places']} identical places)" if h["identical_places"] > 1 else ""))
+                shown.append(f"{h['path']}:{h['line']}  {h['text']}" + (f"   ({h['identical_places']} identical places)" if h["identical_places"] > 1 else ""))
+            print("\n".join(shown))        # read whole before any of it is printed: a bad answer leaves no half list
             return 0
         if verb == "ask":
             out = call(index, "/ask", {"report": rest[0], "max_bytes": opt["--max-bytes"]})
-            if not isinstance(out.get("packet"), str):      # before --out is opened, which empties it
+            if not isinstance(out.get("packet"), str):      # before anything is written to --out
                 raise ValueError("it holds no packet")
             if "--out" in opt:
                 try:
-                    with open(opt["--out"], "w", encoding="utf-8", errors="replace", newline="\n") as f:     # Path.write_text takes newline= only from 3.10
-                        f.write(out["packet"])
+                    # Written beside the file and renamed onto it: a write that fails keeps the packet that was there.
+                    # A link is followed, and a device (NUL) is written as it is: nothing can be renamed onto one.
+                    real = part = opt["--out"]
+                    if os.path.isfile(real) or not os.path.exists(real):    # as given: a link to a pipe resolves to no path
+                        real = os.path.realpath(real)
+                        part = f"{real}.{os.getpid()}.tmp"
+                    try:
+                        with open(part, "w", encoding="utf-8", errors="replace", newline="\n") as f:     # Path.write_text takes newline= only from 3.10
+                            if part != real and os.path.isfile(real):
+                                shutil.copymode(real, part)        # a packet only its owner could read stays so
+                            f.write(out["packet"])
+                        if part != real:
+                            os.replace(part, real)
+                    except BaseException:       # Ctrl-C too: no half packet is left behind
+                        if part != real:
+                            try:
+                                os.unlink(part)
+                            except OSError:
+                                pass
+                        raise
                 except OSError as exc:
                     print(f"cannot write --out {opt['--out']}: {type(exc).__name__}: {exc}")
                     return 2
@@ -173,8 +190,8 @@ def main(argv):
             return 0
         print(json.dumps(call(index, "/" + verb, {}), indent=1))
         return 0
-    except ValueError as exc:
-        print(f"unexpected answer from the holder: {exc}")
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:    # valid JSON of another shape: a list, null, a key not there
+        print(f"unexpected answer from the holder: {exc if type(exc) is ValueError else f'{type(exc).__name__}: {exc}'}")
         return 4
 
 
@@ -186,9 +203,11 @@ if __name__ == "__main__":
         except SystemExit as exc:       # call() exits 3 or 4 itself; flush before leaving all the same
             code = exc.code
         sys.stdout.flush()
-    except BrokenPipeError:
-        # The reader closed the pipe early (`| head`): that is no error and no traceback. Point stdout at the
-        # null device so the flush Python does at exit is quiet too.
+    except OSError as exc:
+        if not isinstance(exc, BrokenPipeError) and exc.errno not in (errno.EINVAL, errno.EPIPE):
+            raise
+        # The reader closed the pipe early (`| head`): that is no error and no traceback. Windows says so with
+        # errno 22, not BrokenPipeError. Point stdout at the null device so the flush Python does at exit is quiet too.
         try:
             os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         except (OSError, ValueError):

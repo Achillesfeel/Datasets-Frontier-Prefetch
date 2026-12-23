@@ -29,10 +29,10 @@ class JobPacket(unittest.TestCase):
         return subprocess.run([sys.executable, "-I", "-B", job.__file__, "--root", self.root,
                                "--files", self.files, "--out", self.out, *more], capture_output=True, timeout=15)
 
-    def rejected(self, names, error):
+    def rejected(self, names, error, max_bytes=300_000):
         self.select(names)
         with self.assertRaisesRegex((ValueError, OSError), error):
-            job.build(self.root, self.files, self.out, 300_000)
+            job.build(self.root, self.files, self.out, max_bytes)
         self.assertFalse(self.out.exists())
 
     def test_cli_whole_files_exact_byte_boundary_and_independent_copy(self):
@@ -77,10 +77,11 @@ class JobPacket(unittest.TestCase):
 
     def test_no_partial_job_for_a_bad_second_file(self):
         self.rejected(["one.py", "absent"], "absent")
-        for data, reason in ((b"x" * 9000 + b"\0", "binary"), (b"\xff", "utf-8"),
-                             (b"x" * 1_000_001, "exceeds")):
+        for data, reason in ((b"x" * 9000 + b"\0", "binary"), (b"\xff", "utf-8")):
             (self.root / "bad").write_bytes(data)
             self.rejected(["one.py", "bad"], reason)
+        (self.root / "bad").write_bytes(b"x" * 1_000_001)
+        self.rejected(["one.py", "bad"], "file exceeds 1000000 bytes", 5_000_000)     # room in the packet: only the file's own cap refuses
 
     def test_no_in_tree_or_existing_output(self):
         with self.assertRaisesRegex(ValueError, "outside"):
@@ -99,14 +100,14 @@ class JobPacket(unittest.TestCase):
                 _winapi.CreateJunction(str(target), str(link))
             else:
                 link.symlink_to(target, target_is_directory=True)
-        except PermissionError:
+        except (OSError, NotImplementedError):              # not allowed, or a volume that has no such links
             self.skipTest("host denied creation of the directory link fixture")
         self.rejected(["link/ok"], "link or junction")
 
     def test_hard_link_to_another_file(self):
         try:
             (self.root / "link.py").hardlink_to(self.root / "one.py")
-        except PermissionError:
+        except (OSError, NotImplementedError):              # FAT and some network volumes: WinError 1, a plain OSError
             self.skipTest("host denied creation of the hard link fixture")
         self.rejected(["link.py"], "no links")
 

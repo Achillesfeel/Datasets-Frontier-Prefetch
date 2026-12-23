@@ -18,8 +18,8 @@ import packet  # noqa: E402
 
 # Every odd separator sits inside a line; each line ends with CRLF.
 ODD = ["a = 1", "\x0c", "b = 2\x1cc\x1dd\x1ee", "f = 3\x85g", "h = 4\u2028i", "j = 5\u2029k", "target_marker = 6"]
-# job_packet refuses form feeds and \x1c to \x1e as control characters, so its file holds the rest.
-JOB = ["a = 1", "f = 3\x85g", "h = 4\u2028i", "j = 5\u2029k", "target_marker = 5"]
+# job_packet refuses every odd separator, each with its own name, so its file holds none.
+JOB = ["a = 1", "", "target_marker = 3"]
 
 
 def truth(path):
@@ -97,6 +97,15 @@ class LineNumbers(unittest.TestCase):
         want = truth(src)
         self.assertEqual([(n, s) for _, n, s in shown], sorted(want.items()))
 
+    def test_job_packet_refuses_each_odd_separator(self):
+        files = self.base / "files.json"
+        files.write_text(json.dumps(["job.py"]), encoding="utf-8")
+        for mark in "\x0c\x1c\x1d\x1e\x85\u2028\u2029":
+            with self.subTest(mark=f"U+{ord(mark):04X}"):
+                (self.root / "job.py").write_bytes(f"a = 1{mark}b\r\ntarget_marker = 2\r\n".encode("utf-8"))
+                with self.assertRaisesRegex(ValueError, f"control characters in job.py: U\\+{ord(mark):04X}$"):
+                    job_packet.build(self.root, files, self.base / "job", 300_000)
+                self.assertFalse((self.base / "job").exists())
 
 
 class Agreement(unittest.TestCase):

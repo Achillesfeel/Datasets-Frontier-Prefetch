@@ -27,7 +27,7 @@ def test_h172_shard_closed_during_load_is_not_deleted(tmp_path, monkeypatch):
     real_open, raced = open, []
 
     def racing_open(file, mode="r", *args, **kwargs):
-        if Path(file) == journal and mode == "r" and not raced:
+        if Path(file) == journal and mode in ("r", "rb") and not raced:    # the journal is read as bytes now
             raced.append(True)
             # the other process closes shard 2 now: shard file, manifest, then the record
             (tmp_path / "hashes-00002.txt").write_text("b\n", encoding="ascii")

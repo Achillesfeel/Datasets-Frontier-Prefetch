@@ -98,7 +98,15 @@ def build(root, files, out, max_bytes):
     made = [p for p in out.parents if not p.exists()]
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
-        return write_job(root, names, out, max_bytes)
+        try:
+            return write_job(root, names, out, max_bytes)
+        except FileNotFoundError:
+            if out.parent.exists():
+                raise
+            # Another run failed and removed the parent both made. What this run makes again is its own to remove.
+            made = [p for p in out.parents if p in made or not p.exists()]
+            out.parent.mkdir(parents=True, exist_ok=True)
+            return write_job(root, names, out, max_bytes)
     except BaseException:
         for folder in made:                                 # a failed run leaves nothing behind
             try:
@@ -119,15 +127,21 @@ def write_job(root, names, out, max_bytes):
                 raise ValueError(f"unexpected resolved path: {name} is {path.name if path.is_relative_to(root) else 'outside --root'}")
             for part in (*reversed(list(path.parents)[:len(name.split("/")) - 1]), path):
                 # resolve() keeps the typed spelling off Windows; a missing file is left for read_file to report
-                if os.path.lexists(part) and part.name not in os.listdir(part.parent):
+                # macOS may list a composed name decomposed: one name, as in file_list. Case stays exact.
+                if os.path.lexists(part) and unicodedata.normalize("NFC", part.name) not in (
+                        unicodedata.normalize("NFC", n) for n in os.listdir(part.parent)):
                     raise ValueError(f"unexpected resolved path: {name} is not the name on disk")
             data = read_file(path)
             try:
                 text = data.decode("utf-8-sig")
             except UnicodeDecodeError as exc:
                 raise ValueError(f"invalid utf-8 in {name}") from exc
-            if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", text):
-                raise ValueError(f"binary or control characters in {name}")
+            # A CR with no LF, a line separator or a bidi control can show a viewer a header or numbered lines
+            # that no file holds: lines are split at LF only.
+            odd = re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029\u202a-\u202e\u2066-\u2069]|\r(?!\n)", text)
+            if odd:
+                which = "a CR with no LF after it" if odd[0] == "\r" else f"U+{ord(odd[0]):04X}"
+                raise ValueError(f"binary or control characters in {name}: {which}")
             body.extend(f"### {name}\n".encode())
             for i, line in enumerate(packet.text_lines(text), 1):
                 body.extend(f"{i:5}  {line}\n".encode())
@@ -144,9 +158,13 @@ def write_job(root, names, out, max_bytes):
         (stage / "packet.md").write_bytes(body)
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         claimed = os.name != "nt"                           # POSIX rename replaces an empty directory: claim the name first
-        if claimed:
-            out.mkdir()
         try:
+            if claimed:
+                try:
+                    out.mkdir()                             # inside the try: Ctrl-C as it returns must not leave it
+                except FileExistsError:
+                    claimed = False                         # another run holds the name
+                    raise
             stage.rename(out)
         except BaseException:
             if claimed:

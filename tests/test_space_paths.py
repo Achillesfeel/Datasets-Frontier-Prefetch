@@ -82,12 +82,20 @@ class HolderSpaceTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_a_file_under_a_root_with_a_space_is_read(self):
-        held = holder.Held.__new__(holder.Held)
-        held.root, held.files, reads = self.root, {}, []
-        held._reindex = lambda rels, *unread: reads.extend(rels) or 0
+        import numpy as np
+        import threading
+        held = holder.Held.__new__(holder.Held)             # no model: only the embedding call is a stand-in
+        held.root, held.files, held.where, held.small, held.lock = self.root, {}, {}, {}, threading.RLock()
+        held.row, held.hashes, held.texts = {}, [], []
+        held.store = np.zeros((8, 4), dtype=np.float32)
+        held.vec = held.store[:0]
+        held.embed = lambda texts: np.ones((len(texts), 4), dtype=np.float32)
+        held.saver = mock.Mock(rows=[])
         ok, note = held.current("sub dir/my file.py")
         self.assertTrue(ok, note)
-        self.assertEqual(reads, ["sub dir/my file.py"])
+        self.assertEqual(held.texts, ['sub dir/my file.py\nx = 1\ny = "two words"'])     # what was read from the disk
+        self.assertEqual(held.files["sub dir/my file.py"]["s"], (self.root / "sub dir" / "my file.py").stat().st_size)
+        self.assertEqual(held.saver.add_file.call_args[0][0]["p"], "sub dir/my file.py")
 
     def test_keep_hands_each_path_on_whole(self):
         index, model = str(Path(self.tmp.name, "an index")), str(Path(self.tmp.name, "a model"))

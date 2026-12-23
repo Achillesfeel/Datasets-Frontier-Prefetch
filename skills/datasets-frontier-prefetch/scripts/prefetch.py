@@ -20,10 +20,11 @@ REFUSED = "Supply a relative REST endpoint on the current GitHub host."
 # The words alone are not enough: a 404 can say "Rate limiting is not enabled", and a jq error echoes the filter.
 RATE_LIMITED = re.compile(r"HTTP 429|\A(?=.*HTTP 403).*rate limit", re.IGNORECASE | re.DOTALL)
 SECONDARY_LIMIT = re.compile(r"secondary rate limit", re.IGNORECASE)
-RETRY_AFTER = re.compile(r"retry[- ]after\W{0,3}(\d+)", re.IGNORECASE)
+RETRY_AFTER = re.compile(r"retry[- ]after\W{0,3}(\d{1,9})", re.IGNORECASE)  # bounded: a longer run overflows the timer
 PLACEHOLDER = re.compile(r"[{}]|:(owner|repo|branch)\b", re.ASCII)  # gh fills {owner} and the older :owner
 DEADLINE_ERROR = "not finished before --deadline"
 TOO_DEEP = "GitHub CLI output is JSON nested too deeply to process."
+NOT_FINITE = "GitHub CLI output holds a number that JSON cannot carry (NaN or Infinity)."
 CALL_TIMEOUT = 90
 DEFAULT_DEADLINE = 110  # ends before a caller's 120-second tool timeout kills the batch with nothing printed
 MAX_DEADLINE = 2000000  # about 23 days, in place of "inf": the longest wait every platform's timers accept
@@ -223,7 +224,7 @@ def read_one(gh, path, jq, first_line=False, max_bytes=0, paginate=False, deadli
                 code, error = refused or (1, "Not requested.")
                 row.update(exit=code, error=f"{error} {why}")
                 return row
-            if secondary:
+            if secondary or deadline_at is None:  # whenever the retry cap applied, the wait is spent from it
                 waited += delay
             ends = time.monotonic() + delay
             time.sleep(delay)
@@ -340,7 +341,7 @@ def find_gh(environ=None):
 def list_entries(text):
     """One endpoint per line, optionally followed by a tab and a --jq filter for that endpoint only."""
     entries = []
-    for line in text.splitlines():
+    for line in re.split(r"\r\n|\r|\n", text):  # these only: splitlines also cuts at a form feed or U+2028 inside a filter
         line = line.strip()
         if not line:
             continue
@@ -400,8 +401,9 @@ def main(argv=None):
     def emit(i, row):
         try:  # inside a list, so the row is nested as deeply here as in the final print
             text = json.dumps([{"index": i, **row}], allow_nan=False)[1:-1]
-        except RecursionError:
-            row = {"path": paths[i], "ok": False, "exit": 1, "data": None, "error": TOO_DEEP}
+        except (RecursionError, ValueError) as exc:  # ValueError: 1e999 is read as inf, which JSON cannot carry
+            row = {"path": paths[i], "ok": False, "exit": 1, "data": None,
+                   "error": TOO_DEEP if isinstance(exc, RecursionError) else NOT_FINITE}
             text = json.dumps({"index": i, **row}, allow_nan=False)
         rows[i] = row
         if args.jsonl:

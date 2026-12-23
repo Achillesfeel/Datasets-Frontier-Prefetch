@@ -1,4 +1,5 @@
-"""Regression tests for the prefetch.py review findings F213 to F221. Fake gh, no network."""
+"""Regression tests for the prefetch.py review findings F213, F214 and F217 to F221. Fake gh, no network.
+F216 is in test_fable_f216.py; no test is named for F215."""
 import contextlib
 import importlib.util
 import io

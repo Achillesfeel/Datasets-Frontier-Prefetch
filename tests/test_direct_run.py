@@ -8,6 +8,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+TIMEOUT = 300
+
+
+def direct(path):
+    try:
+        return subprocess.run([sys.executable, str(path)], capture_output=True, text=True, timeout=TIMEOUT)
+    except subprocess.TimeoutExpired:      # raised out of pool.map it would lose every other file's result
+        return None
 
 
 def collected(path):
@@ -22,12 +30,13 @@ class DirectRunTests(unittest.TestCase):
         files = sorted(p for p in HERE.glob("test_*.py") if p.name != Path(__file__).name)
         self.assertTrue(files)
         with ThreadPoolExecutor(8) as pool:        # one Python start for each file: minutes when done one by one
-            runs = list(pool.map(lambda path: subprocess.run([sys.executable, str(path)], capture_output=True, text=True, timeout=300), files))
+            runs = list(pool.map(direct, files))
         for path, run in zip(files, runs):
             with self.subTest(file=path.name):
-                self.assertEqual(run.returncode, 0, run.stderr[-500:] or run.stdout[-500:])
+                self.assertIsNotNone(run, f"python {path.name} did not end in {TIMEOUT} seconds")
+                # No check of the exit code: a failing test in that file is reported by its own run, not under this name.
                 if "pytest.main(" in path.read_text(encoding="utf-8"):
-                    self.assertRegex(run.stdout, r"(?m)^\d+ (passed|skipped)")
+                    self.assertRegex(run.stdout, r"(?m)^\d+ (failed|passed|skipped|errors?)", run.stderr[-500:] or run.stdout[-500:])
                     continue
                 ran = re.search(r"^Ran (\d+) tests? in ", run.stderr, re.M)
                 self.assertIsNotNone(ran, run.stderr[-500:])

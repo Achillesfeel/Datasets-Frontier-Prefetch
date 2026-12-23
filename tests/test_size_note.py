@@ -11,6 +11,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 scripts = Path(__file__).resolve().parents[1] / "skills/datasets-frontier-prefetch/scripts"
 sys.path.insert(0, str(scripts))
@@ -175,9 +176,12 @@ class PacketNote(Base):
         self.assertNotIn("note", json.loads(out)[0])
 
     def test_a_failed_row_has_no_note_and_keeps_its_exit_code(self):
-        code, out = self.make({"a.py": big(90_000)}, "Fix nothing.\n")
+        with mock.patch.object(packet, "write_packet", side_effect=OSError("disk full")):    # fails with the sizes known
+            code, out = self.make({"a.py": big(90_000)}, "Fix a.py:10.\n")
         self.assertEqual(code, 1)
-        self.assertNotIn("note", json.loads(out)[0])
+        row = json.loads(out)[0]
+        self.assertEqual((row["ok"], row["error"]), (False, "disk full"))
+        self.assertNotIn("note", row)
 
 
 class LaneNote(Base):

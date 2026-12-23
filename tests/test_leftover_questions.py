@@ -1,3 +1,7 @@
+import unittest
+
+import direct_run
+
 import json
 import sys
 from pathlib import Path
@@ -66,3 +70,9 @@ def test_changed_packet_is_refused_with_advice(tmp_path, monkeypatch, capsys, bo
 
 if __name__ == "__main__":        # it uses pytest's own marks or fixtures
     raise SystemExit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))
+
+
+load_tests = direct_run.loader(globals())
+
+if __name__ == "__main__":
+    unittest.main()

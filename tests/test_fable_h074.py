@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "dataset
 import count
 
 
-def test_h074_hashes_table_is_compacted(tmp_path):
+def test_h074_hashes_table_is_compacted(tmp_path, monkeypatch):
     root, index = tmp_path / "tree", tmp_path / "index"
     root.mkdir()
     for name in ("a.txt", "b.txt"):
@@ -31,8 +31,13 @@ def test_h074_hashes_table_is_compacted(tmp_path):
     # one current line per path, not one per re-hash
     assert len(lines()) == 2
     assert sorted(line.split("\t", 3)[3] for line in lines()) == ["a.txt", "b.txt"]
-    # the kept hashes are still reused
-    assert set(count.read_hashes(index / "hashes.tsv")) == {"a.txt", "b.txt"}
+    # the kept hashes are still reused: a build with no file touched reads none again
+    hashed = []
+    monkeypatch.setattr(count, "file_hash", lambda path: hashed.append(path))
+    count.build(a)
+    monkeypatch.undo()
+    assert hashed == []
+    assert len(lines()) == 2
     (root / "b.txt").unlink()
     count.build(a)
     assert [line.split("\t", 3)[3] for line in lines()] == ["a.txt"]

@@ -86,7 +86,7 @@ python -I -B skills/datasets-frontier-prefetch/scripts/bridge.py demo-lane/index
 
 ## Hand the work over
 
-Group short questions from one project and give [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents) the generated instructions. In one live run, **three readers returned twelve quotes that matched the current source**. There was also one load check. Judge the meaning separately. [Check the answers and retry only missing evidence](skills/datasets-frontier-prefetch/references/meaning-packets.md#grouped-questions)
+Group short questions from one project and give [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents) the instructions that `questions.py pack` writes. In one live run, **three readers returned twelve quotes that matched the current source**. Judge the meaning separately. [Check the answers and retry only missing evidence](skills/datasets-frontier-prefetch/references/meaning-packets.md#grouped-questions)
 
 Prefetch never launches those readers. Review each packet before sharing it. Exclusions check names and can miss sensitive text inside ordinary files.
 
@@ -100,10 +100,12 @@ This needs Claude Code 2.1.275 or later. On an older version, run `/plugin marke
 
 Then ask Claude a question about your code. Example: `Use the datasets-frontier-prefetch skill to find where a rate limit is handled.`
 
-Already using the earlier marketplace? Switch from the earlier `prefetch` plugin to `datasets-frontier-prefetch`. Keep only one enabled copy. The Python commands and job format are unchanged. Check the reported version in a fresh session. The active skill is `datasets-frontier-prefetch:datasets-frontier-prefetch`. You can also use the scripts directly from a checkout. This marketplace also lists `datasets-frontier-bare-agents`, so install that plugin from one marketplace only.
+You can also use the scripts directly from a checkout. This marketplace also lists `datasets-frontier-bare-agents`, so install that plugin from one marketplace only.
+
+Already using the earlier marketplace? Switch from the earlier `prefetch` plugin to `datasets-frontier-prefetch`. Keep only one enabled copy. The Python commands and job format are unchanged. Check the reported version in a fresh session. The active skill is `datasets-frontier-prefetch:datasets-frontier-prefetch`.
 
 ## Verify the release
 
 Run `python -m pytest -q tests` from the repo with pytest installed. The tests use local fixtures. Check the skip summary for platform and model requirements.
 
-**1.11.2** · [Skill](skills/datasets-frontier-prefetch/SKILL.md) · [Changelog](CHANGELOG.md) · [Earlier public source](https://github.com/Achillesfeel/prefetch/tree/aa5040fb8cb668f6bb3499e2491892052063fe65) · [MIT licence](LICENSE)
+**1.11.3** · [Skill](skills/datasets-frontier-prefetch/SKILL.md) · [Changelog](CHANGELOG.md) · [Earlier public source](https://github.com/Achillesfeel/prefetch/tree/aa5040fb8cb668f6bb3499e2491892052063fe65) · [MIT licence](LICENSE)

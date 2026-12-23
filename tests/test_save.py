@@ -1,6 +1,5 @@
 """Kill the index save step at every disk step and reopen the folder, with no model and no graphics card."""
 import atexit
-import itertools
 import json
 import os
 import sys
@@ -12,10 +11,11 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "datasets-frontier-prefetch" / "scripts"))
 try:
     import numpy as np
+except ImportError:                                  # numpy missing on this machine
+    np = None
+if np is not None:                                   # with numpy here, a save.py that cannot be imported is an error, not a skip
     import reservation
     import save
-except ImportError:                                  # numpy missing on this machine
-    save = None
 
 
 class Killed(BaseException):
@@ -49,7 +49,7 @@ def missing(folder):
     return sorted(p for p, r in files.items() if any(c[2] not in known for c in r["c"]))
 
 
-@unittest.skipIf(save is None, "save needs numpy")
+@unittest.skipIf(np is None, "save needs numpy")
 class KillTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -110,10 +110,18 @@ class KillTests(unittest.TestCase):
     def test_a_failed_manifest_write_is_retried_before_records_at_close(self):
         s = self.open()
         self.index(s, "a.py", "h1")
-        with mock.patch.object(save.os, "replace", side_effect=itertools.chain([None] * 3, itertools.repeat(PermissionError("busy")))), \
+        real = os.replace
+
+        def replace(tmp, dest):                              # by name: the shard files land as in a real run
+            if Path(dest).name == "manifest.json":
+                raise PermissionError("busy")
+            real(tmp, dest)
+        with mock.patch.object(save.os, "replace", replace), \
                 mock.patch("time.sleep"):                    # the write waits for a busy manifest before it gives up
             with self.assertRaises(PermissionError):
                 s._write(1)
+        self.assertEqual(sorted(p.name for p in self.dir.glob("*-00001.*")), ["hashes-00001.txt", "texts-00001.json", "vectors-00001.npy"])
+        self.assertFalse((self.dir / "manifest.json").exists())
         with mock.patch.object(save.os, "replace", side_effect=Killed), self.assertRaises(Killed):
             s.close()
         s.lock = None                                        # a killed process gives its writer lock up
@@ -207,7 +215,7 @@ def rows_on_disk(folder):
     return out
 
 
-@unittest.skipIf(save is None, "save needs numpy")
+@unittest.skipIf(np is None, "save needs numpy")
 class SmallShardTests(unittest.TestCase):
     """P1-7: every small re-index left one more three-file shard, for good."""
 
@@ -239,6 +247,10 @@ class SmallShardTests(unittest.TestCase):
     def files(self, folder=None):
         return sorted(p.name for p in (folder or self.dir).iterdir() if p.name.startswith(("vectors-", "hashes-", "texts-")))
 
+    def stamps(self, n):
+        """When each of a shard's three files was written, and what is in it."""
+        return [(p.stat().st_mtime_ns, p.read_bytes()) for p in (self.dir / name for name in save.shard_files(n))]
+
     def check(self, s):
         self.assertEqual(rows_on_disk(self.dir), self.want)          # same rows, same order: ties rank as before
         self.assertEqual(missing(self.dir), [])
@@ -259,11 +271,17 @@ class SmallShardTests(unittest.TestCase):
 
     def test_merged_shards_fill_up_and_are_then_left_alone(self):
         with mock.patch.object(save, "SHARD_ROWS", 64), self.no_sync():
-            s = self.open()
+            s, full = self.open(), {}
             for i in range(300):
                 self.edit(s, i, rows=1 + i % 5)
                 self.assertLess(len(s.manifest["shards"]), len(self.want) / 32 + 16)
+                for n in s.manifest["shards"]:               # at half a shard or more it is no longer merged
+                    if s.counts[n] >= 32 and n not in full:
+                        full[n] = self.stamps(n)
             self.assertLessEqual(max(s.counts.values()), 64)         # never larger than a full shard
+            self.assertGreater(len(full), 10)
+            self.assertLessEqual(set(full), set(s.manifest["shards"]))
+            self.assertEqual({n: self.stamps(n) for n in full}, full, "a full shard was written again")
         self.check(s)
 
     def test_an_index_with_many_small_shards_is_merged_at_the_next_write(self):
@@ -309,6 +327,10 @@ class SmallShardTests(unittest.TestCase):
                 self.assertEqual(rows_on_disk(folder)[:15], self.want[:15])
                 self.edit(again, 16)
                 self.assertEqual(rows_on_disk(folder)[:15], self.want[:15])
+                if killed:                                   # one more edit, as any index gets: the merge is done again
+                    self.edit(again, 17)
+                    self.assertLess(len(again.manifest["shards"]), 16)
+                self.assertEqual(len(self.files(folder)), 3 * len(again.manifest["shards"]), "a killed merge left shard files for good")
                 self.assertEqual(missing(folder), [])
             if not killed:
                 self.assertGreater(step, 40)                         # the merge and its 48 removals were reached

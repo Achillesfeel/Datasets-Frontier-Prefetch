@@ -27,7 +27,7 @@ def test_h106_reader_ends_after_stop_with_full_queue(tmp_path, monkeypatch):
     names = [f"f{i}.py" for i in range(300)]
     for n in names:
         (src / n).write_text(n, encoding="utf-8")
-    cut, made = [], []
+    cut, made, filled = [], [], []
 
     def file_chunks(text):
         cut.append(text)
@@ -43,6 +43,7 @@ def test_h106_reader_ends_after_stop_with_full_queue(tmp_path, monkeypatch):
                 end = time.monotonic() + 20
                 while (len(cut) < len(names) or not self.full()) and time.monotonic() < end:
                     time.sleep(0.01)
+                filled.append(len(cut) == len(names) and self.full())
                 (out / "STOP").touch()
             return super().get(*args, **kw)
 
@@ -72,11 +73,13 @@ def test_h106_reader_ends_after_stop_with_full_queue(tmp_path, monkeypatch):
     for t in extra:
         t.join(timeout=5)
     leaked = [t.name for t in extra if t.is_alive()]
-    while any(t.is_alive() for t in extra):        # let a stuck reader go, so the failing run leaves nothing behind
+    end = time.monotonic() + 10                    # a thread that draining cannot free must not hang the failing run
+    while any(t.is_alive() for t in extra) and time.monotonic() < end:      # let a stuck reader go
         try:
-            made[0].get(timeout=0.1)
+            queue.Queue.get(made[0], timeout=0.1)  # not Q.get: that one waits and makes STOP again
         except queue.Empty:
             pass
+    assert filled[:1] == [True], "the stop was asked for before every file was cut and the queue was full"
     assert not leaked, f"threads still alive after build stopped: {leaked}"
 
 

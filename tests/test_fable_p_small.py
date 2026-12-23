@@ -58,6 +58,8 @@ class Holder(BaseHTTPRequestHandler):
 
 
 class Bridge(unittest.TestCase):
+    TOKEN = "tok-7f3a9"                               # found in the output in any form: bare, quoted or inside a longer text
+
     def setUp(self):
         self.dir = temp(self)
         self.server = HTTPServer(("127.0.0.1", 0), Holder)
@@ -65,7 +67,7 @@ class Bridge(unittest.TestCase):
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
         Holder.seen, Holder.answer, Holder.status, Holder.extra = [], b"{}", 200, 0
-        self.live(json.dumps({"port": self.server.server_port, "token": "t"}))
+        self.live(json.dumps({"port": self.server.server_port, "token": self.TOKEN}))
 
     def live(self, text):
         (self.dir / "LIVE.json").write_text(text, encoding="utf-8")
@@ -79,10 +81,10 @@ class Bridge(unittest.TestCase):
         code, out, err = self.run_bridge(*args)
         self.assertEqual((code, err), (3, ""), out)
         self.assertIs(json.loads(out)["live"], False)
-        self.assertNotIn('"t"', out)
+        self.assertNotIn(self.TOKEN, out)
 
     def test_a_broken_notice_is_not_live(self):                                       # F106
-        for text in ("", '{"port": 1', "{}", '{"port": 5}', "[]", '{"port": "x", "token": "t"}', '{"port": 99999999, "token": "t"}'):
+        for text in ("", '{"port": 1', "{}", '{"port": 5}', "[]", '{"port": "x", "token": "tok-7f3a9"}', '{"port": 99999999, "token": "tok-7f3a9"}'):
             with self.subTest(text=text):
                 self.live(text)
                 self.assert_not_live("status")
@@ -97,7 +99,7 @@ class Bridge(unittest.TestCase):
         proxy = "http://127.0.0.1:9"
         code, out, _ = self.run_bridge("status", HTTP_PROXY=proxy, http_proxy=proxy, NO_PROXY="", no_proxy="")
         self.assertEqual((code, json.loads(out)), (0, {}))
-        self.assertEqual(Holder.seen, [("/status", "t", {})])
+        self.assertEqual(Holder.seen, [("/status", self.TOKEN, {})])
 
     def test_a_refusal_and_a_large_answer(self):
         Holder.answer, Holder.status = b"no", 403
@@ -239,7 +241,7 @@ class Citations(unittest.TestCase):
         text = ("/**\n * Validates the token\n   plain words\n */\nint a = b\n  * c;\nfoo(\"src/*.js\");\nbar();\n/* one */\nbaz();\n"
                 "/* two\n   end */ qux();\n")
         self.check("a.js", text, {1: "non_code", 2: "non_code", 3: "non_code", 4: "non_code", 5: True, 6: True, 7: True, 8: True,
-                                  10: True, 12: True})
+                                  9: "non_code", 10: True, 11: "non_code", 12: True})
 
     def test_other_line_comments(self):                                               # F222
         self.check("a.sql", "-- the limit\nSELECT 1;\n", {1: "non_code", 2: True})

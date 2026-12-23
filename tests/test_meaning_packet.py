@@ -105,8 +105,11 @@ class MeaningPacket(unittest.TestCase):
         self.assertLessEqual(row["bytes"],4000)
 
     def test_no_success_for_oversize_header(self):
-        r = self.report("big.md", "hello " * 500)
-        self.assertFalse(mp.build_all(self.root,[r],self.out,2000,0)[0]["ok"])
+        r = self.report("big.md", "average rows " * 300)     # matches code, so only the size can refuse it
+        row = mp.build_all(self.root,[r],self.out,2000,0)[0]
+        self.assertFalse(row["ok"])
+        self.assertNotIn("no_match", row)
+        self.assertIn("do not fit", row["error"])
         self.assertFalse((self.out/"big.md").exists())
 
     def test_code_first_excludes_test_clues_and_abstains_on_no_match(self):
@@ -260,9 +263,11 @@ class MeaningPacket(unittest.TestCase):
         self.assertEqual((self.out / "a.md").read_text(encoding="utf-8"), "my notes\n")
 
     def test_bad_input_is_refused(self):
-        self.assertEqual(run("--root", str(self.base / "nope"), "--report", "x.md", "--out-dir", str(self.out))[0], 2)
+        a = self.report("a.md", "x")                        # one bad input in each call; keywords only, so no model can start
+        self.assertEqual(run("--root", str(self.base / "nope"), "--report", str(a), "--out-dir", str(self.out), "--keywords-only")[0], 2)
+        code, out = run("--root", str(self.root), "--report", str(self.reports / "nope.md"), "--out-dir", str(self.out), "--keywords-only")
+        self.assertEqual((code, json.loads(out)[0]["ok"]), (1, False))      # a missing report is a failed row, not a usage error
         self.assertEqual(run("--root", str(self.root), "--out-dir", str(self.out))[0], 2)
-        self.report("a.md", "x")
         self.assertEqual(run("--root", str(self.root), "--reports-dir", str(self.reports), "--out-dir", str(self.out),
                              "--max-bytes", "5000", "--wide-bytes", "4000")[0], 2)
         self.assertEqual(run("--root", str(self.root), "--reports-dir", str(self.reports), "--out-dir", str(self.out), "--batch", "huge")[0], 2)

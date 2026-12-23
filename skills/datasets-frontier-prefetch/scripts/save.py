@@ -86,9 +86,18 @@ class Saver:
         self.lock = _locks.get(key)              # before anything is read: a second process must not even load the manifest
         if self.lock is None:
             self.lock = _locks[key] = _Lock(self.dir)
-        for old in self.lock.failed:             # this one takes over: a late close of the old one would put its older list back
-            old.closed, old.lock = True, None
-        self.lock.failed.clear()
+        # every plain attribute first: the sweep and the journal repair below call methods that read them
+        self.stale = []                          # shard files merged into another one and not removed yet
+        self.reservation = None                  # set by the holder: then records and new shards go through it
+        self.done = {}                           # relative path -> (size, modified time) of finished files
+        self.torn = False                        # the last journal append failed, perhaps in the middle of a record
+        self.rows, self.hashes, self.texts, self.pending, self.waiting, self.ready = [], [], [], set(), [], []
+        self.held = set()                        # paths with a record in waiting: the list is searched only for these
+        self.unlisted = False                    # a shard is on disk that the manifest there does not list yet
+        self.seconds = 0.0
+        self.closed = False
+        self.known = set()                       # hashes of every chunk already on disk
+        self.counts = {}                         # shard number -> rows in it
         self.manifest = {"model": model_tag, "max_tokens": max_tokens, "dim": None, "shards": [], "vectors": 0, "files": 0}
         m = self.dir / "manifest.json"
         if m.is_file():
@@ -96,26 +105,34 @@ class Saver:
             if (old.get("model"), old.get("max_tokens")) != (model_tag, max_tokens):
                 raise SystemExit(f"{self.dir} was built with {old.get('model')} at {old.get('max_tokens')} tokens; use another folder")
             self.manifest = old
-        self.known = set()                       # hashes of every chunk already on disk
-        self.counts = {}                         # shard number -> rows in it
-        for n in self.manifest["shards"]:
-            names = (self.dir / f"hashes-{n:05d}.txt").read_text(encoding="ascii").split()
-            self.counts[n] = len(names)
-            self.known.update(names)
-        self.stale = []                          # shard files merged into another one and not removed yet
-        self.reservation = None                  # set by the holder: then records and new shards go through it
+        self._load_hashes()
+        # only once this one can open, and before its first write or removal: a refused one must leave the old one its rows
+        for old in self.lock.failed:             # this one takes over: a late close of the old one would put its older list back
+            old.closed, old.lock = True, None
+        self.lock.failed.clear()
         last = max(self.counts, default=0)       # a merge's old shards all have lower numbers than the ones it made
         for name in sorted(os.listdir(self.dir)):    # left by a kill after a merge's manifest, or by a removal that failed
             number = name.split(".")[0].rpartition("-")[2]
             if number.isdecimal() and int(number) < last and int(number) not in self.counts:
                 if (name[:-4] if name.endswith(".tmp") else name) in shard_files(int(number)) and not self._remove(name):
                     self.stale.append(name)      # open in another program: tried again after the next write
-        self.done = {}                           # relative path -> (size, modified time) of finished files
-        self.torn = False                        # the last journal append failed, perhaps in the middle of a record
-        f = self.dir / "files.jsonl"
+        self._replay()
+        atexit.register(self.close)
+
+    def _load_hashes(self):
+        """The chunks of every shard the manifest lists."""
+        self.known, self.counts = set(), {}
+        for n in self.manifest["shards"]:
+            names = (self.dir / shard_files(n)[2]).read_text(encoding="ascii").split()
+            self.counts[n] = len(names)
+            self.known.update(names)
+
+    def _replay(self):
+        """Read the journal of finished files, end a cut-off line and write off the files whose chunks are lost."""
+        m, f = self.dir / "manifest.json", self.dir / "files.jsonl"
         if f.is_file():
-            line, lost = "\n", {}                # an empty journal has no cut-off line to end
-            with open(f, encoding="utf-8") as fh:    # line by line: the journal grows with every edit
+            line, lost = b"\n", {}               # an empty journal has no cut-off line to end
+            with open(f, "rb") as fh:            # line by line: the journal grows with every edit; bytes, as a cut can leave any
                 for line in fh:
                     try:
                         r = json.loads(line)
@@ -128,27 +145,18 @@ class Saver:
                                 lost[r["p"]] = [c[2] for c in r["c"]]
                     except ValueError:
                         pass                     # a line cut off by a crash: that file is simply done again
-            if not line.endswith("\n"):          # the last line read
+            if not line.endswith(b"\n"):         # the last line read
                 with open(f, "a", encoding="utf-8") as fh:
                     fh.write("\n")               # end a cut-off line, or it would swallow the next record
             if lost:                             # chunks in no listed shard: removed in the journal too, which holder.py reads
                 if m.is_file():                  # another program may have closed a shard since the list was read
                     new = json.loads(m.read_text(encoding="utf-8"))
                     if new["shards"] != self.manifest["shards"]:
-                        self.manifest, self.known, self.counts = new, set(), {}
-                        for n in new["shards"]:
-                            names = (self.dir / f"hashes-{n:05d}.txt").read_text(encoding="ascii").split()
-                            self.counts[n] = len(names)
-                            self.known.update(names)
+                        self.manifest = new
+                        self._load_hashes()
                         lost = {path: hashes for path, hashes in lost.items() if not self.known.issuperset(hashes)}
                 self._records([{"p": path, "deleted": True} for path in sorted(lost)])
             self.manifest["files"] = len(self.done)
-        self.rows, self.hashes, self.texts, self.pending, self.waiting, self.ready = [], [], [], set(), [], []
-        self.held = set()                        # paths with a record in waiting: the list is searched only for these
-        self.unlisted = False                    # a shard is on disk that the manifest there does not list yet
-        self.seconds = 0.0
-        self.closed = False
-        atexit.register(self.close)
 
     def add(self, hashes, vectors, texts):
         """Queue newly embedded chunks with their text; a full shard is written at once. The text is kept so a
@@ -217,7 +225,7 @@ class Saver:
                 if flush:
                     fh.flush()
                     to_disk(fh.fileno())
-            os.replace(tmp, self.dir / name)
+            self._replace(tmp, name)
             if self.reservation:
                 self.reservation.hold(name)
         self.counts[n] = len(names)
@@ -291,16 +299,19 @@ class Saver:
             fh.write(json.dumps(self.manifest))
             fh.flush()                           # before the rename: a power cut must not leave an empty list, or one naming removed shards
             to_disk(fh.fileno())
+        self._replace(tmp, "manifest.json")
+        self.unlisted = False
+
+    def _replace(self, tmp, name):
         import time
         for attempt in range(10):
             try:
-                os.replace(tmp, self.dir / "manifest.json")
+                os.replace(tmp, self.dir / name)
                 break
-            except PermissionError:              # Windows: a reader has the manifest open for a moment
+            except PermissionError:              # Windows: a reader has the manifest open, or a scanner the new file, for a moment
                 if attempt == 9:
                     raise
                 time.sleep(0.05)
-        self.unlisted = False
 
     def _files(self):
         """Called when a shard is written or the run ends: write every record that no longer waits for a chunk.
@@ -325,19 +336,19 @@ class Saver:
         if not ready:
             return
         lines = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in ready)
+        journal = self.dir / "files.jsonl"
+        if self.torn and journal.is_file() and journal.stat().st_size:      # reading is allowed beside the reserved handle
+            with open(journal, "rb") as fh:
+                fh.seek(-1, os.SEEK_END)
+                if fh.read(1) != b"\n":         # end the cut-off line, or it would swallow the first record of this try
+                    lines = "\n" + lines
+        self.torn = True
         if self.reservation and self.reservation.append_handle:
             self.reservation.append(lines)
         else:
-            journal = self.dir / "files.jsonl"
-            if self.torn and journal.is_file() and journal.stat().st_size:
-                with open(journal, "rb") as fh:
-                    fh.seek(-1, os.SEEK_END)
-                    if fh.read(1) != b"\n":     # end the cut-off line, or it would swallow the first record of this try
-                        lines = "\n" + lines
-            self.torn = True
             with open(journal, "a", encoding="utf-8") as fh:
                 fh.write(lines)
-            self.torn = False
+        self.torn = False
         for r in ready:
             if r.get("deleted"):
                 self.done.pop(r["p"], None)

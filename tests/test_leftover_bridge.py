@@ -1,3 +1,7 @@
+import unittest
+
+import direct_run
+
 import json
 import socket
 import sys
@@ -69,3 +73,9 @@ def test_docstring_tells_of_busy():
 
 if __name__ == "__main__":        # it uses pytest's own marks or fixtures
     raise SystemExit(pytest.main([__file__, "-q", "-p", "no:cacheprovider"]))
+
+
+load_tests = direct_run.loader(globals())
+
+if __name__ == "__main__":
+    unittest.main()

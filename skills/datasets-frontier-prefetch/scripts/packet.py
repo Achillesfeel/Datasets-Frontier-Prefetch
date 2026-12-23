@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 import unicodedata
 
 MAX_FILE_BYTES = 1_000_000
@@ -84,7 +85,10 @@ def names_a_file(path, line):
         return True
     if looks_secret(name):
         # Listed so the reader sees it was left out. The bare words are prose far more often than a file name.
-        return path.lower() not in ("secrets", "credentials", "deploy_key") or line is not None
+        # So is one run on from them with no dot and no folder: credentials-based, secrets_manager.
+        prose = path.lower() == "deploy_key" or (path == name and "." not in name
+                                                 and name.lower().startswith(("secrets", "credentials")))
+        return not prose or line is not None
     if line is not None and "." not in name.lstrip(".") and any(c.isalpha() for c in name):
         return True  # tools/launch:7 or x:3, but not 12:30
     stem, dot, ext = name.rpartition(".")
@@ -105,16 +109,22 @@ SKIP_FOLDERS = frozenset((".git", ".hg", ".svn", "node_modules", "__pycache__", 
                           ".mypy_cache", ".pytest_cache", ".ruff_cache"))
 
 
+def folded(name):
+    """A name as a volume that ignores case would compare it. lower() leaves a long s (U+017F) and a fullwidth
+    letter as they are, and such a volume opens .ssh or id_rsa under those spellings too."""
+    return unicodedata.normalize("NFKC", name).casefold()
+
+
 def looks_secret(name):
-    return SECRET_RX.match(name.lower()) is not None
+    return SECRET_RX.match(folded(name)) is not None
 
 
 def secret_path(parts):
     """True when the file name looks like a secret or any folder on the way is a secret folder."""
     parts = [p for p in parts if p not in ("", ".")]
     # macOS can open a file's fork as <file>/..namedfork/data, so the name before ..namedfork is a file name too.
-    names = parts[-1:] + [p for p, after in zip(parts, parts[1:]) if after.lower() == "..namedfork"]
-    return any(looks_secret(p) for p in names) or any(p.lower() in SECRET_FOLDERS for p in parts[:-1])
+    names = parts[-1:] + [p for p, after in zip(parts, parts[1:]) if folded(after) == "..namedfork"]
+    return any(looks_secret(p) for p in names) or any(folded(p) in SECRET_FOLDERS for p in parts[:-1])
 
 
 LINK_RX = re.compile(r"\]*(?<=\])(?:\(|:[ \t]+)<?")  # between a Markdown link's label and its target
@@ -154,7 +164,7 @@ def mentions(text):
                     # its own folder or another line is kept: an absolute target, or a ../ that leaves the root, is not read.
                     if inside and (label in (same, same.rpartition("/")[2])) and (line is None or not target.group(2) or int(target.group(2)) == line):
                         continue
-            found.append((f"{path}:{line}" if line else path, path, line))
+            found.append((f"{path}:{line}" if line is not None else path, path, line))  # app.py:0 names a line too
     return found
 
 
@@ -214,7 +224,7 @@ def walk(root):
     without entering secret folders or tool caches."""
     found = []
     for folder, dirs, names in os.walk(root, followlinks=False):
-        dirs[:] = sorted(d for d in dirs if d.lower() not in SECRET_FOLDERS and d not in SKIP_FOLDERS)
+        dirs[:] = sorted(d for d in dirs if folded(d) not in SECRET_FOLDERS and d not in SKIP_FOLDERS)
         base = Path(folder).relative_to(root)
         found.extend((base / name).as_posix() for name in names)
     return sorted(found)
@@ -250,6 +260,7 @@ class Batch:
     def __init__(self):
         self.root = None
         self.tests = {}
+        self.invalid = set()  # test files whose last reading had bytes that are not valid UTF-8
         self.places = {}  # listed path -> (stamp, what locate gave)
         self.matched = {}  # globs -> the listed paths they match
         self.room = 16_000_000
@@ -259,6 +270,7 @@ class Batch:
             self.tree = walk(root)
             self.root = root
             self.tests.clear()
+            self.invalid.clear()
             self.places.clear()
             self.matched.clear()
             self.room = 16_000_000
@@ -293,15 +305,17 @@ class Batch:
         cached = self.tests.get(path)
         if cached and cached[0] == stamp:
             return cached[1]
-        body = read_lines(path)[0]
+        body, _, bad = read_lines(path)
+        (self.invalid.add if bad else self.invalid.discard)(path)
         if body is not None and st.st_size <= self.room:
             self.tests[path] = (stamp, body)
             self.room -= st.st_size
         return body
 
 
-def test_mentions(root, tree, globs, wanted, batch=None):
-    """[(test path, [(line number, text)])] for test files that mention a named file's stem: sorted, 5 lines each."""
+def test_mentions(root, tree, globs, wanted, batch=None, invalid=None):
+    """[(test path, [(line number, text)])] for test files that mention a named file's stem: sorted, 5 lines each.
+    invalid, a list, gets the path of each one with a shown line whose bytes were not valid UTF-8."""
     stems = sorted({Path(rel).stem for rel in wanted})
     if not stems:
         return []
@@ -310,11 +324,19 @@ def test_mentions(root, tree, globs, wanted, batch=None):
     for rel in batch.test_paths(globs) if batch else matching(tree, globs):
         if rel in wanted:
             continue
+        listed = rel
         rel, st = batch.locate_test(rel) if batch else (locate(root, rel)[0], None)
-        if rel is None:
+        if rel is not None and rel != listed:  # a link: its target is spelled as the link has it, wanted as listed
+            rel = as_listed(root, rel)
+        # A link resolves to its target: a file the brief names, or a test already taken, is not shown again.
+        if rel is None or rel in wanted or any(rel == seen for seen, _ in found):
             continue
         try:
-            body = batch.read_test(root / rel, st) if batch else read_lines(root / rel)[0]
+            if batch:
+                body = batch.read_test(root / rel, st)
+                bad = root / rel in batch.invalid
+            else:
+                body, _, bad = read_lines(root / rel)
         except OSError:  # a test file that cannot be read (left root-owned by a sudo run, say) is skipped like a binary one
             continue
         if body is None:
@@ -326,6 +348,9 @@ def test_mentions(root, tree, globs, wanted, batch=None):
         hits = list(itertools.islice(matching_lines, MAX_TEST_LINES))
         if hits:
             found.append((rel, hits))
+            # Only when a shown line was altered: bytes replaced elsewhere in the file change nothing in the packet.
+            if bad and invalid is not None and any("\ufffd" in text[:MAX_LINE_CHARS] for _, text in hits):
+                invalid.append(rel)
     return found
 
 
@@ -402,10 +427,18 @@ def build(root, brief, commands, span, globs, max_bytes, clock, batch=None):
         raise ValueError(f"none of the files the brief names could be read under the root ({why})")
     narrower = [s for s in NARROWER_SPANS if s < span]
     excerpts = excerpts_for(found, span)
-    tests = [(rel, f"`{rel}` (test mentions)", [(f"`{rel}`", hits)])
-             for rel, hits in test_mentions(root, tree, globs, found.wanted, batch)]
+    bad_tests = []
+    tests = [(rel, f"`{inline(rel)}` (test mentions)", [(f"`{inline(rel)}`", hits)])
+             for rel, hits in test_mentions(root, tree, globs, found.wanted, batch, invalid=bad_tests)]
     when = clock().astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     dropped, dropped_tests = [], 0  # labels, in the order they were dropped: tests, then excerpts
+    rows = []  # the same for the row, where a test keeps its real name: JSON escapes it, the packet cannot
+
+    def drop(group, test):
+        rel, label, shown = group.pop()
+        dropped.append(label)
+        rows.append(f"{rel} (test mentions)" if test else label.replace("`", ""))
+        return shown
     while True:
         text = render(brief.name, when, commands, excerpts, tests, found.missing, found.skipped,
                       short_list(dropped, dropped_tests), max_bytes)
@@ -419,24 +452,29 @@ def build(root, brief, commands, span, globs, max_bytes, clock, batch=None):
             excerpts = excerpts_for(found, span, narrower.pop(0))
             continue
         while len(tests) > 1 and size > max_bytes:  # at least this much is over, so drop it all before the next render
-            _, label, shown = tests.pop()
+            shown = drop(tests, True)
             size -= sum(len(excerpt_block(head, hits).encode("utf-8", errors="replace")) + 1 for head, hits in shown)
-            dropped.append(label)
             dropped_tests += 1
         while not tests and len(excerpts) > 1 and size > max_bytes:  # the same for excerpts, last one first
-            _, label, shown = excerpts.pop()
+            shown = drop(excerpts, False)
             size -= sum(len(excerpt_block(head, hits).encode("utf-8", errors="replace")) + 1 for head, hits in shown)
-            dropped.append(label)
         if size > max_bytes:  # the lowest priority goes first: tests, then the last excerpt
             dropped_tests += bool(tests)
-            dropped.append((tests or excerpts).pop()[1])
+            drop(tests or excerpts, bool(tests))
     bad = (["the brief"] if bad_brief else []) + [rel for rel in found.wanted if found.loaded[rel][2]]
+    bad += [inline(rel) for rel, _, _ in tests if rel in bad_tests]  # a test dropped for size shows no altered line
     warning = ("Bytes that are not valid UTF-8 were replaced in: " + ", ".join(bad)) if bad else ""
     if not excerpts:
         warning = f"No source excerpt fits within --max-bytes {max_bytes}. Increase the limit or narrow the brief. {warning}".strip()
     named_bytes = sum((root / rel).stat().st_size for rel in found.wanted)
     return (text, list(dict.fromkeys(rel for rel, _, _ in excerpts)), [rel for rel, _, _ in tests],
-            [d.replace("`", "") for d in dropped], warning, (named_bytes, len(found.wanted)))
+            rows, warning, (named_bytes, len(found.wanted)))
+
+
+def inline(rel):
+    """A listed path for inline code in a heading or a note. A test file's name is not the brief's: a backtick or
+    a line break in one would close the code and read as the packet's own text, so each becomes '?'."""
+    return "".join("?" if c == "`" or unicodedata.category(c) in ("Cc", "Zl", "Zp") else c for c in rel)
 
 
 def short_list(dropped, tests):
@@ -491,7 +529,7 @@ def gather(root, tree, named, refresh=False, batch=None):
                 continue
             if len(hits) != 1:
                 found.missing.setdefault(written, f"{len(hits)} files have that name: "
-                                         + ", ".join(f"`{h}`" for h in hits)
+                                         + ", ".join(f"`{inline(h)}`" for h in hits)
                                          if hits else "no file has that name under the root")
                 continue
             rel, reason = locate(root, hits[0])
@@ -541,12 +579,12 @@ def excerpts_for(found, span, narrow=None):
     for rel, asked in found.wanted.items():
         body = found.loaded[rel][0]
         if not body:
-            label = f"`{rel}` is empty" + by_name_note(found, rel)
+            label = f"`{inline(rel)}` is empty" + by_name_note(found, rel)
             excerpts.append((rel, label, [(label, [])]))
             continue
 
         def heading(a, b):
-            return f"`{rel}` lines {a}-{b} of {len(body)}" + by_name_note(found, rel, a, b)
+            return f"`{inline(rel)}` lines {a}-{b} of {len(body)}" + by_name_note(found, rel, a, b)
 
         for lo, hi in ranges_for(asked, len(body), span):
             inside = (n for n in asked if lo <= (n or 1) <= hi)
@@ -633,9 +671,23 @@ def write_packet(out, data):
             open(out, "r+b").close()  # a read-only packet is still refused
             if not on_windows():
                 tmp.chmod(out.stat().st_mode)
-        os.replace(tmp, out)
-    except PermissionError:  # the folder takes no new file, or on Windows a reader holds the old packet open
-        out.write_bytes(data)
+        for wait in (0.05, 0.1, 0.2, None):  # on Windows another run or a reader holds the old packet for a moment
+            try:
+                os.replace(tmp, out)
+                break
+            except PermissionError:
+                if wait is None or not on_windows():
+                    raise
+                time.sleep(wait)
+    except PermissionError:  # the folder takes no new file, or on Windows a reader still holds the old packet open
+        # Two runs that write one packet in place can leave the shorter one followed by the other's tail. Whichever
+        # run reads that writes again, so the file is left whole; an earlier run's ok then means a replaced packet.
+        for _ in range(3):
+            out.write_bytes(data)
+            if out.read_bytes() == data:
+                break
+        else:
+            raise OSError(f"{out} was written by another run at the same time and is mixed; run again") from None
     finally:
         try:
             tmp.unlink(missing_ok=True)
@@ -660,8 +712,15 @@ def check_outputs(items):
         seen[key] = item["brief"]
 
 
-def make_packet(index, item, clock, batch=None):
-    """Build and write one packet; every failure becomes a row with ok false and a plain error."""
+def file_id(path):
+    """(device, file number) of an existing file, or None where the volume gives no file number."""
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino) if st.st_ino else None
+
+
+def make_packet(index, item, clock, batch=None, written=None):
+    """Build and write one packet; every failure becomes a row with ok false and a plain error.
+    written, a dict, maps each packet this command has written to its brief, by file and not by spelling."""
     brief = Path(item["brief"])
     out = out_path(item)
     row = {"index": index, "brief": str(brief), "out": str(out), "ok": False, "bytes": 0, "files": [], "tests": [],
@@ -669,6 +728,10 @@ def make_packet(index, item, clock, batch=None):
     try:
         if out.exists() and brief.exists() and out.samefile(brief):
             raise ValueError(f"refusing to replace {out}: it is the brief itself; give another --out")
+        # check_outputs compares spellings, and on Linux a folder can ignore case (WSL /mnt/c, CIFS, ext4 casefold)
+        # where normcase does nothing. Such a file exists only once the first packet is written, so look now.
+        if written and out.exists() and file_id(out) in written:
+            raise ValueError(f"{written[file_id(out)]} and {brief} would both write {out}: give each its own out")
         # An interrupted write_packet can leave an empty file, and replacing one loses nothing.
         if out.exists() and not (out.is_file() and (out.stat().st_size == 0 or is_packet(out))):
             raise ValueError(f"refusing to replace {out}: it is not a packet this script wrote")
@@ -676,6 +739,8 @@ def make_packet(index, item, clock, batch=None):
                                                      item["tests"], item["max_bytes"], clock, batch)
         data = text.encode("utf-8", errors="replace")
         write_packet(out, data)
+        if written is not None and file_id(out):
+            written[file_id(out)] = str(brief)
     except (OSError, ValueError) as exc:
         row["error"] = str(exc)
         return row
@@ -779,8 +844,9 @@ def main(argv=None, clock=None):
     clock = clock or (lambda: datetime.now(timezone.utc))
     rows = []
     batch = Batch() if len(items) > 1 else None
+    written = {}
     for i, item in enumerate(items):
-        rows.append(make_packet(i, item, clock, batch))
+        rows.append(make_packet(i, item, clock, batch, written))
         if args.jsonl:
             print(json.dumps(rows[-1]), flush=True)
     if not args.jsonl:

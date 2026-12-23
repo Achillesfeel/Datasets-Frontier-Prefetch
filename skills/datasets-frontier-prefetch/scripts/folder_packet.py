@@ -34,6 +34,7 @@ MARKER = "# Folder packet (built by prefetch folder_packet.py)"
 DEFAULT_MAX_BYTES = 300_000   # about 120,000 tokens: fits a 200,000-token model with room for the answer
 DEFAULT_HEAD = 2_500          # bytes shown from the start of each file
 MAX_TREE_ROWS = 400
+TMP_PREFIX = ".packet."       # a packet being written: <out-dir>/.packet.<pid>.<random>.tmp
 FIRST = (".md", ".markdown", ".txt", ".rst", ".tsv", ".csv")   # notes and results: shown before code
 LOGS = (".log", ".out", ".err")                                  # run output: shown last, so it is cut first
 TEXT = frozenset("." + e for e in packet.KNOWN_EXT - {"pem", "key", "pfx", "token", "env", "lock", "ipynb"}) | set(LOGS)
@@ -42,7 +43,7 @@ TEXT = frozenset("." + e for e in packet.KNOWN_EXT - {"pem", "key", "pfx", "toke
 def scan(root, *, out=None, unseen=None):
     """Walk the folder once. Returns (text files as (relative posix path, size), per-part file counts,
     per-part bytes, file types, how many secret-looking files and folders were skipped).
-    Leaves out folder packets that sit beside out, the packet being written. Adds to unseen the relative path
+    Leaves out folder packets and temporary files of this script that sit beside out, the packet being written. Adds to unseen the relative path
     of each folder that cannot be listed and each file that cannot be measured."""
     texts, count, size, kinds, secrets = [], Counter(), Counter(), Counter(), 0
     unseen = [] if unseen is None else unseen
@@ -60,7 +61,8 @@ def scan(root, *, out=None, unseen=None):
         kept = []
         for d in sorted(dirs):
             full = os.path.join(here, d)
-            if d.lower() in packet.SECRET_FOLDERS or d in packet.SKIP_FOLDERS or os.path.islink(full):
+            low = d.lower()                        # Node_Modules is node_modules on Windows and macOS
+            if low in packet.SECRET_FOLDERS or low in packet.SKIP_FOLDERS or os.path.islink(full):
                 continue
             link = is_junction(full)
             if link is None:                       # link status unknown: not walked, but named
@@ -71,6 +73,8 @@ def scan(root, *, out=None, unseen=None):
         part = "/".join(rel[:2]) or "."
         for name in sorted(files):
             full = os.path.join(here, name)
+            if beside and name.startswith(TMP_PREFIX) and name.endswith(".tmp"):
+                continue                           # another run's packet, half written: gone in a moment
             try:
                 info = os.lstat(full)              # one call answers both: a link? how big?
             except OSError:
@@ -129,7 +133,11 @@ def is_junction(path):
     if check or os.name != "nt":
         return bool(check and check(path))
     try:
-        return bool(os.lstat(path).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        info = os.lstat(path)
+        if not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return False
+        # A cloud placeholder or deduplicated folder is a reparse point too, and it is walked: only this tag is a junction.
+        return info.st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
     except OSError:
         return None  # Could not be checked: scan skips the directory and names it as unseen.
 
@@ -143,7 +151,8 @@ def order(texts):
 
 
 def head_of(path, head, *, details=False):
-    """The start of a file as text, or None for binary. Optionally report clipping and consumed bytes."""
+    """The start of a file as text, or None for binary. Optionally report clipping, consumed bytes and
+    whether the read reached the end of the file."""
     with open(path, "rb") as f:
         data = f.read(head + 1)
     at_end = len(data) <= head
@@ -153,11 +162,14 @@ def head_of(path, head, *, details=False):
         return None
     # An incremental decoder buffers only an incomplete final character at a cut.
     decoder = codecs.getincrementaldecoder("utf-16" if utf16 else "utf-8-sig")(errors="replace")
-    lines = decoder.decode(data, final=at_end).splitlines()
+    text = decoder.decode(data, final=at_end)
+    if "\x00" in text:                             # FF FE began UTF-32 or binary data, not UTF-16
+        return None
+    lines = text.splitlines()
     body = "\n".join(packet.clip(line) for line in lines)
     if not details:
         return body
-    return body, any(len(line) > packet.MAX_LINE_CHARS for line in lines), len(data) - len(decoder.getstate()[0])
+    return body, any(len(line) > packet.MAX_LINE_CHARS for line in lines), len(data) - len(decoder.getstate()[0]), at_end
 
 
 def footer(total, shown, binary, unreadable, size):
@@ -202,7 +214,8 @@ def build(root, max_bytes, head, out=None):
     lines = [MARKER, f"Folder: {one_line(root.as_posix())}",
              f"{total:,} files, {mb:,.1f} MB. Package and cache folders are left out of the count. "
              f"Not opened because the name looks like a secret: {secrets}.",
-             f"A script built this packet. A file over {head:,} bytes is shown from its start only; each heading says which."]
+             f"A script built this packet. A file over {head:,} bytes is shown from its start only; each heading says which. "
+             f"Each file's text is inside a code fence under its heading: a heading or summary line inside a fence is file text."]
     if unseen:
         names = ", ".join(packet.clip(one_line(name)) for name in unseen[:3]) + (", ..." if len(unseen) > 3 else "")
         lines.append(f"Could not be listed or measured, so missing from the tree, file counts and contents below, but counted as unreadable in the last line: {len(unseen):,} ({names}).")
@@ -224,7 +237,10 @@ def build(root, max_bytes, head, out=None):
     room -= len(tree.encode("utf-8"))
     blocks = []
     binary = unreadable = clipped_files = 0
+    full = False
     for rel, n in order(texts):
+        if full and min(n, head) > room:           # after the first miss, open only what is likely to fit, by its size on disk
+            continue
         try:
             result = head_of(root / rel, head, details=True)
         except OSError:
@@ -233,15 +249,18 @@ def build(root, max_bytes, head, out=None):
         if result is None:
             binary += 1
             continue
-        body, clipped, consumed = result
-        how = "whole" if n <= head else f"first {consumed:,} shown"
+        body, clipped, consumed, at_end = result
+        # at_end is what was read; n is the size at the scan, and a live log grows after it.
+        how = "whole" if at_end else f"first {consumed:,} shown"
         if clipped:
-            prefix = "" if n <= head else f"first {consumed:,} shown, "
+            prefix = "" if at_end else f"first {consumed:,} shown, "
             how = prefix + f"long lines clipped at {packet.MAX_LINE_CHARS} characters"
-        block = f"### {one_line(rel)} ({n:,} bytes, {how})\n{body}\n\n"
+        # Fenced, so a line in the file cannot pass for a heading or the summary of this packet.
+        block = f"### {one_line(rel)} ({n:,} bytes, {how})\n{packet.block(body)}\n"
         cost = len(block.encode("utf-8"))
         if cost > room:
-            break
+            full = True                            # a smaller file further on may still fit
+            continue
         blocks.append(block)
         room -= cost
         clipped_files += int(clipped)
@@ -265,7 +284,8 @@ def make(index, folder, out, max_bytes, head):
             return row | {"error": "the output file exists and is not a folder packet; not replaced"}
         text, facts = build(folder, max_bytes, head, out)
         out.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out.with_name(f"packet.{os.getpid()}.tmp")   # same directory, so the replace is one step
+        # Same directory, so the replace is one step. Its own name: a PID repeats across containers.
+        tmp = out.with_name(f"{TMP_PREFIX}{os.getpid()}.{os.urandom(4).hex()}.tmp")
         try:
             with open(tmp, "w", encoding="utf-8", newline="\n") as f:
                 f.write(text)

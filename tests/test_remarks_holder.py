@@ -101,8 +101,9 @@ def wait_for_notice(path):
     raise AssertionError("LIVE.json was not written")
 
 
-@pytest.mark.parametrize("unreadable", [True, False])
-def test_stop_removes_only_a_notice_it_can_tell_is_its_own(tmp_path, monkeypatch, capsys, unreadable):
+@pytest.mark.parametrize("notice_is", ["unreadable", "another holder's", "its own"])
+def test_stop_removes_only_a_notice_it_can_tell_is_its_own(tmp_path, monkeypatch, capsys, notice_is):
+    unreadable = notice_is == "unreadable"
     monkeypatch.setattr(holder, "Held", FakeHeld)
     monkeypatch.setattr(holder.reservation, "Reservation", FakeReservation)
     index = tmp_path / "index"
@@ -115,8 +116,9 @@ def test_stop_removes_only_a_notice_it_can_tell_is_its_own(tmp_path, monkeypatch
     notice = wait_for_notice(live)
 
     other = json.dumps({"token": "another holder", "port": 1})
-    if unreadable:
+    if notice_is != "its own":
         live.write_text(other, encoding="utf-8")
+    if unreadable:
         real = Path.read_text
 
         def read_text(self, *a, **k):
@@ -143,6 +145,9 @@ def test_stop_removes_only_a_notice_it_can_tell_is_its_own(tmp_path, monkeypatch
         assert live.read_bytes().decode("utf-8") == other
         assert "LIVE.json could not be removed" in printed
         assert "stopped: LIVE.json removed" not in printed
+    elif notice_is == "another holder's":                # readable, so only the token says whose it is
+        assert live.exists()
+        assert live.read_bytes().decode("utf-8") == other
     else:
         assert not live.exists()
         assert "stopped: LIVE.json removed" in printed

@@ -56,7 +56,7 @@ class FolderPacket(unittest.TestCase):
         self.assertTrue(text.startswith(fp.MARKER + "\n"))
         self.assertEqual((facts["files"], facts["text_files"], facts["shown"]), (4, 3, 3))
         self.assertIn("- src/deep: 1 files", text)
-        self.assertIn("### README.md (6 bytes, whole)\nhello\n", text)
+        self.assertIn("### README.md (6 bytes, whole)\n```\nhello\n```\n", text)
         self.assertIn(".py 2", text)
         self.assertNotIn("p.png (", text)
         self.assertIn("(Shown: all 3 text files.)", text)
@@ -69,8 +69,9 @@ class FolderPacket(unittest.TestCase):
         self.assertEqual(facts["shown"], 3)
 
     def test_notes_come_before_code_and_shallow_before_deep(self):
-        text, _ = self.build({"a.py": "code\n", "z/deep/NOTES.md": "deep note\n", "z/REPORT.md": "report\n", "TOP.txt": "top\n"})
-        places = [text.index(f"### {name} ") for name in ("TOP.txt", "z/REPORT.md", "z/deep/NOTES.md", "a.py")]
+        # Depth and name order disagree here: sorted by path alone, a/deep/NOTES.md would come first.
+        text, _ = self.build({"a.py": "code\n", "a/deep/NOTES.md": "deep note\n", "z/REPORT.md": "report\n", "zz.txt": "top\n"})
+        places = [text.index(f"### {name} ") for name in ("zz.txt", "z/REPORT.md", "a/deep/NOTES.md", "a.py")]
         self.assertEqual(places, sorted(places))
 
     def test_never_over_the_limit_and_says_what_was_cut(self):
@@ -165,8 +166,25 @@ class FolderPacket(unittest.TestCase):
         self.assertIn("more characters]", text)
 
     def test_same_folder_same_packet(self):
-        files = {"a.md": "one\n", "b/c.py": "two\n"}
-        self.assertEqual(self.build(files)[0], self.build(files)[0])
+        files = {"a.md": "one\n", "b.txt": "two\n", "b/c.py": "three\n", "d/e.js": "four\n"}
+        first = self.build(files)[0]
+        real_walk = os.walk
+
+        def backwards(top, **kw):                 # another disk or file system lists the same folder in another order
+            for here, dirs, names in real_walk(top, **kw):
+                dirs.reverse()
+                names.reverse()
+                yield here, dirs, names
+
+        with patch.object(os, "walk", backwards):
+            again = fp.build(self.root, 300_000, 2_500)[0]
+        self.assertEqual(first, again)
+        # Written by hand, so an order that is stable in this process but not the intended one fails as well.
+        self.assertEqual([line[4:].split(" ")[0] for line in first.splitlines() if line.startswith("### ")],
+                         ["a.md", "b.txt", "b/c.py", "d/e.js"])
+        self.assertEqual([line for line in first.splitlines() if line.startswith("- ")],
+                         ["- .: 2 files, 0.0 MB", "- b: 1 files, 0.0 MB", "- d: 1 files, 0.0 MB"])
+        self.assertIn("## File types\n.md 1, .txt 1, .py 1, .js 1\n", first)   # equal counts: in the order found
 
     def test_a_link_out_of_the_folder_is_not_followed(self):
         make(self.root, {"a.md": "inside\n"})

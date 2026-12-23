@@ -1,5 +1,6 @@
 """Offline tests for save.py: cut-off journal lines, lone surrogates, power cuts and failed appends."""
 import atexit
+import ctypes
 import json
 import os
 import sys
@@ -13,6 +14,7 @@ import direct_run
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "datasets-frontier-prefetch" / "scripts"))
 try:
     import numpy as np
+    import reservation
     import save
 except ModuleNotFoundError as exc:
     if exc.name != "numpy":
@@ -112,12 +114,42 @@ def test_f234_power_cut_after_ordinary_shard_keeps_index_usable(tmp_path, monkey
 
 
 class FullDisk:
-    """A reservation whose journal append fails."""
+    """Where nothing is reserved (not Windows): a reservation whose journal append fails once."""
     append_handle = 1
     handles = {}
+    failed = False
+
+    def __init__(self, folder):
+        self.journal = folder / "files.jsonl"
 
     def append(self, lines):
-        raise OSError("disk full")
+        if not self.failed:
+            self.failed = True
+            raise OSError("the reserved append failed: disk full")
+        with open(self.journal, "ab") as fh:
+            fh.write(lines.encode("utf-8"))
+
+    def release(self):
+        pass
+
+
+def full_once(tmp_path):
+    """The holder's own reservation on Windows, where the disk is full for the first write through its handle."""
+    if os.name != "nt":
+        return FullDisk(tmp_path)
+    held = reservation.Reservation(tmp_path)
+    held.open_append()
+    assert held.append_handle, held.notes
+    real, failed = held.k32.WriteFile, []
+
+    def write(handle, data, size, done, overlapped):
+        if failed:
+            return real(handle, data, size, done, overlapped)
+        failed.append(size)
+        ctypes.set_last_error(112)               # ERROR_DISK_FULL
+        return 0
+    held.k32.WriteFile = write
+    return held
 
 
 def test_f235_failed_append_keeps_ready_records(tmp_path, monkeypatch):
@@ -125,13 +157,15 @@ def test_f235_failed_append_keeps_ready_records(tmp_path, monkeypatch):
     saver = save.Saver(tmp_path, "model", 128)
     saver.add_file({"p": "a.py", "s": 1, "m": 2, "c": []})
 
-    saver.reservation = FullDisk()
-    with pytest.raises(OSError, match="disk full"):
-        saver._commit()
+    saver.reservation = full_once(tmp_path)
+    try:
+        with pytest.raises(OSError, match="the reserved append failed"):
+            saver._commit()
+        saver.close()                            # the disk has room again: the retry goes through the same reservation
+    finally:
+        saver.reservation.release()
 
-    saver.reservation = None                     # the disk has room again
-    saver.close()
-
+    assert (tmp_path / "files.jsonl").read_bytes() == b'{"p":"a.py","s":1,"m":2,"c":[]}\n'     # once, and whole
     assert save.Saver(tmp_path, "model", 128).done == {"a.py": (1, 2)}
 
 

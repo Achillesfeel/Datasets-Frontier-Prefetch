@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -43,26 +44,39 @@ class BatchTests(unittest.TestCase):
                 self.assertEqual(rows, [{"path": "user", "ok": True, "exit": 0, "data": value}])
 
     def test_projected_text_query_commas_duplicate_order_and_overlap(self):
-        gate = threading.Barrier(3)
+        gate, lock, later = threading.Barrier(3), threading.Lock(), threading.Event()
         vals = ["repos/org/b/issues?labels=a,b", "user", "user"]
+        seen = []
         def reply(cmd, **kwargs):
             self.assertEqual(cmd[:6], ["gh", "api", "--method", "GET", "--jq", ".name"])
             self.assertEqual(cmd[-2], "--")
             gate.wait(timeout=3)
+            with lock:
+                seen.append(cmd[-1])
+                both = seen.count("user") == 2
+            if cmd[-1] != "user":  # the first input answers last, so completion order is never input order
+                self.assertTrue(later.wait(timeout=3))
+                time.sleep(0.2)  # lets the two rows before it be collected
+            elif both:
+                later.set()
             return subprocess.CompletedProcess(cmd, 0, (cmd[-1] + "\n").encode(), b"")
         result, rows = self.cli(["--jq", ".name", "--jobs", "3", *vals], reply)
         self.assertEqual(result, 0)
+        self.assertEqual([r["path"] for r in rows], vals)
+        self.assertEqual(sorted(seen), sorted(vals))  # the repeated path is read twice
         self.assertEqual([r["data"] for r in rows], vals)
 
     def test_invalid_path_is_rejected_before_entire_batch(self):
         for item in ["-f", "--method", "https://example.com/demo", "//external/api", "user a", "../user", "graphql", "a\\b", "a#b",
                      "repos/{owner}/{repo}/pulls/12", "repos/o/{repo}", "search/issues?q=repo:{owner}/{repo}"]:
-            with self.subTest(path=item), patch.object(batch.subprocess, "run") as run, contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
+            # gh is "found", so exit 2 can only come from the endpoint check and not from a PC without gh
+            with self.subTest(path=item), patch.object(batch, "find_gh", return_value="gh"), patch.object(batch.subprocess, "run") as run, contextlib.redirect_stderr(io.StringIO()) as said, self.assertRaises(SystemExit) as err:
                 try:
                     batch.main(["--", "user", item])
                 finally:
                     run.assert_not_called()
             self.assertEqual(err.exception.code, 2)
+            self.assertRegex(said.getvalue(), r"error: (Supply a relative REST endpoint|Each REST endpoint must be a single path|Write the full OWNER/REPO)")
 
     def test_list_file_is_literal_and_blank_lines_skipped(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -119,10 +133,17 @@ class BatchTests(unittest.TestCase):
         self.assertEqual((result, [r["path"] for r in rows]), (0, ["user", "rate_limit"]))
 
     def test_offline_missing_cli_empty_list_and_width(self):
-        for args in [["user"], [], ["--jobs", "0", "user"], ["--jobs", "17", "user"]]:
-            with self.subTest(args=args), patch.object(batch, "find_gh", return_value=None), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
-                batch.main(args)
+        # Only the first case has no gh: in the others exit 2 must come from the usage check itself.
+        for args, gh, cause in [(["user"], None, "GitHub CLI (gh) is unavailable"), ([], "gh", "Name at least one REST endpoint"),
+                                (["--jobs", "0", "user"], "gh", "argument --jobs: invalid choice"),
+                                (["--jobs", "17", "user"], "gh", "argument --jobs: invalid choice")]:
+            with self.subTest(args=args), patch.object(batch, "find_gh", return_value=gh), patch.object(batch.subprocess, "run") as run, contextlib.redirect_stderr(io.StringIO()) as said, self.assertRaises(SystemExit) as err:
+                try:
+                    batch.main(args)
+                finally:
+                    run.assert_not_called()
             self.assertEqual(err.exception.code, 2)
+            self.assertIn(cause, said.getvalue())
 
 
 if __name__ == "__main__":
