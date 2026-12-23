@@ -19,10 +19,11 @@ Why: a tool-using chat pays for its whole context again on every turn, so a job 
 - Survey a folder with `folder_packet.py`.
 - Count a big tree with `count.py`. A missing hash leaves copy status unverified.
 - For repeat searches, use a lane. Read [live directory](references/live-directory.md) first.
-  - Run `lane.py open` to open a reusable index kept in memory (RAM).
+  - Run `lane.py open` to open a reusable index kept in memory (RAM). The index and the GPU are local and free, so no approval is needed.
+  - Keep one lane per tree. Give its `LANE/index` path to every chat that searches the tree, because each extra copy takes RAM.
   - Run `lane.py status`. Use the index only when `held` is true and `live` is true. With `held` false the lane has a count only.
   - Add `--live-index LANE/index` to the `meaning_packet.py` command.
-  - Finish with `lane.py close`.
+  - Close it with `lane.py close` when the last search is done. That frees the RAM.
 - Use `bridge.py confirm` to re-read the cited file on disk. The search index can miss edits preserving both size and modified time. Restart older holders before relying on fresh confirmations.
 - Use [local Git](references/local-git.md) for commit subjects in a clone.
 - Batch three or more [GitHub reads](references/github-reads.md) with `prefetch.py`. Run the batch directly. If every row fails, stop and run `gh auth status` to check for a login error before retrying.
@@ -33,7 +34,7 @@ The commands below are examples. Run them with this skill folder as the current 
 
 ```sh
 python -I -B "scripts/job_packet.py" --root project --files files.json --out job
-python -I -B "scripts/meaning_packet.py" --root project --reports-dir reports --out-dir packets --code-first --max-bytes 8000 --wide-bytes 24000 --keywords-only
+python -I -B "scripts/meaning_packet.py" --root project --reports-dir reports --out-dir packets --code-first --max-bytes 8000 --wide-bytes 24000
 ```
 
 For `job_packet.py`:
@@ -46,7 +47,10 @@ For `meaning_packet.py`:
 - Use one Markdown file per question in `reports/`.
 - Each `reports/NAME.md` gives `packets/NAME.md` and `packets/wide/NAME.md`.
 - Read `packets/NAME.md` first. Use the wide packet only when evidence is missing.
-- `--keywords-only` skips local embeddings (search by meaning). Drop it only when keywords miss the code.
+- It searches by meaning on the graphics card (GPU) and by keywords, then merges the two. `--device auto` is the default. It times each device once and uses the fastest.
+- Run heavy text ranking on the GPU, not the processor (CPU). Tests show it 9 to 27 times faster.
+- Check `ran_on` in the output. With no GPU it uses the processor. With no local model it uses keywords alone and says so in `note`.
+- Add `--keywords-only` for a few quick questions about a small tree, where loading the model takes longer than the search.
 
 ## Produce a checked patch
 

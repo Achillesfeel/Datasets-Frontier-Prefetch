@@ -106,4 +106,4 @@ Already using the earlier marketplace? Switch from the earlier `prefetch` plugin
 
 Run `python -m pytest -q tests` from the repo with pytest installed. The tests use local fixtures. Check the skip summary for platform and model requirements.
 
-**1.11.1** · [Skill](skills/datasets-frontier-prefetch/SKILL.md) · [Changelog](CHANGELOG.md) · [Earlier public source](https://github.com/Achillesfeel/prefetch/tree/aa5040fb8cb668f6bb3499e2491892052063fe65) · [MIT licence](LICENSE)
+**1.11.2** · [Skill](skills/datasets-frontier-prefetch/SKILL.md) · [Changelog](CHANGELOG.md) · [Earlier public source](https://github.com/Achillesfeel/prefetch/tree/aa5040fb8cb668f6bb3499e2491892052063fe65) · [MIT licence](LICENSE)

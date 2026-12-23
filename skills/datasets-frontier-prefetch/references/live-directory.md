@@ -21,9 +21,9 @@ No step here spends model tokens. Local work still uses disk, RAM and processor 
 | Step | Authority | It worked when |
 |---|---|---|
 | Count | Read access to the tree | The report distinguishes verified copies from unchecked files |
-| `open` | Owner's approval for a background process, storage and GPU use | `status` shows `held` and `live` as true |
+| `open` | None for RAM, disk and GPU use on this computer. Say that you opened it, and close it after | `status` shows `held` and `live` as true |
 | `--reserve` | Authority to reserve memory and prevent sleep | The `reserved` notes in `LIVE.json` show what took effect, and name each index file that could not be reserved |
-| Packets | Approval to write packets and use the GPU | `packets` holds output for your report |
+| Packets | Write access to the output folder | `packets` holds output for your report |
 | `status`, `compare` | Read access | You get one JSON object |
 | `changed`, `check` | Lane access, as `changed` refreshes the index | You get counts or verdicts |
 | `close` | Lane owner only | `state` is `closed` and, for a held lane, `holder_stopped` is true |
@@ -105,6 +105,7 @@ A lane manages `holder.py keep` for you. For a separately built index use `pytho
 
 ## GPU and reservation
 
+- Keep one lane per tree and share its `LANE/index` path. Each extra lane holds its own copy of the index in RAM.
 - The holder loads the model at start, then frees the GPU after 30 idle seconds. The index stays in RAM.
 - The next packet, `ask` or new chunk reloads the model on demand.
 - In `status`, `holder.card` names the device and `holder.card_held` shows whether the model is loaded.

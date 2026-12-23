@@ -9,8 +9,8 @@ Use meaning packets when a plain-language report names no file. The script ranks
 
 ## Know what needs authority
 
-- **Free steps** are keyword packets, local meaning packets, `--probe`, `pack`, `check` and the paired launcher's `--plan`. They make no paid model calls.
-- **Ask first** before installing packages, downloading a model, starting a live holder or launching agents. Launching sends packet code to a model and uses allowance.
+- **Free steps** are keyword packets, local meaning packets on the GPU or processor, a live holder, `--probe`, `pack`, `check` and the paired launcher's `--plan`. They make no paid model calls.
+- **Ask first** before installing packages, downloading a model or launching agents. Launching sends packet code to a model and uses allowance.
 - The scripts never download anything.
 
 ## Start with one report
@@ -18,17 +18,17 @@ Use meaning packets when a plain-language report names no file. The script ranks
 Write one question in `REPORTS/one.md`, then run the smallest check.
 
 ~~~bash
-python -I -B scripts/meaning_packet.py --keywords-only --root PROJECT --report REPORTS/one.md --out-dir PACKETS-trial --max-bytes 8000 --wide-bytes 24000
+python -I -B scripts/meaning_packet.py --root PROJECT --report REPORTS/one.md --out-dir PACKETS-trial --max-bytes 8000 --wide-bytes 24000
 ~~~
 
-- Expect exit 0 and a row with `"ok": true` and `"method": "keywords"`.
+- Expect exit 0 and a row with `"ok": true`. `"method"` is `"keywords+meaning"` with a local model and `"keywords"` without one. `ran_on` names the device.
 - Open the file named in `out` and confirm that it shows relevant code. A weak match can still return `ok`.
 - Find the larger packet in `PACKETS-trial/wide`.
 
 Broaden to a folder of reports once that packet looks right. The project is indexed once for all the reports in a run, so pass related reports together.
 
 ~~~bash
-python -I -B scripts/meaning_packet.py --keywords-only --code-first --root PROJECT --reports-dir REPORTS --out-dir PACKETS --max-bytes 8000 --wide-bytes 24000
+python -I -B scripts/meaning_packet.py --code-first --root PROJECT --reports-dir REPORTS --out-dir PACKETS --max-bytes 8000 --wide-bytes 24000
 ~~~
 
 - Use `--code-first` for implementation questions only. It skips common tests, prose and configuration files.
@@ -52,7 +52,7 @@ Exit 1 means at least one report failed. The other packets still exist. Read `er
 Retry only the failed report in a new folder.
 
 ~~~bash
-python -I -B scripts/meaning_packet.py --keywords-only --root PROJECT --report REPORTS/failed.md --out-dir PACKETS-retry --max-bytes 8000 --wide-bytes 24000
+python -I -B scripts/meaning_packet.py --root PROJECT --report REPORTS/failed.md --out-dir PACKETS-retry --max-bytes 8000 --wide-bytes 24000
 ~~~
 
 The fixed packet stays in `PACKETS-retry`. `pack` reads one folder, so pack `PACKETS-retry` as its own job with a new `JOB` name. Use `PACKETS-retry/wide` for its second pass.

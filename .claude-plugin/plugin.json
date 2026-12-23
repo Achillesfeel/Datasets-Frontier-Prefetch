@@ -1,7 +1,7 @@
 {
   "name": "datasets-frontier-prefetch",
   "displayName": "Datasets-Frontier-Prefetch",
-  "version": "1.11.1",
+  "version": "1.11.2",
   "description": "Build numbered packets from local files or plain questions and check quotes against current source. With an optional local model and its runtime, keep a project in RAM for repeat lookups. Gather evidence without launching readers.",
   "author": {
     "name": "Datasets Frontier"
