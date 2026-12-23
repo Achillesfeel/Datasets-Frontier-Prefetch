@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.11.4
+
+- The full guide now says what a packet saves over an agent that searches for itself, measured on the same 12 jobs. No script changed.
+
 ## 1.11.3
 
 - **Behaviour change:** `job_packet.py` refuses a source file that holds a lone CR, U+0085, U+2028, U+2029 or a bidi control (U+202A to U+202E, U+2066 to U+2069), because these can show a forged file header or forged numbered lines in packet.md. The error names the character. From 1.10.0 such files were accepted.

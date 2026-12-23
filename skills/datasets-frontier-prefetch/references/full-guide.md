@@ -61,6 +61,8 @@ When you give a folder packet to [another AI reader](#ask-a-reader), add this li
 
 ## Ask a reader
 
+Give the reader a packet instead of tools to search with. On the same 12 repair jobs, Sonnet passed 58% from a 24,000-byte search packet at 2.5 US cents a run. As an agent that searched for itself it passed 50% at 2.3 to 2.9 times the cost, not counting a memory file those agents carried. The gap in passes could be chance. The agent costs more because it re-reads its context at every step. With the exact code in the packet it passed 65% at 1.9 US cents, so a narrower packet is worth the effort.
+
 Prefetch launches no reader. The chat that launches the readers runs these scripts. The readers get the packet in their prompt and need neither this skill nor a tool.
 
 If the task needs judgement, use `run_oneshot.py` from [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents). Ask the user for the model and the per-reader budget, then run `--plan` with both and show the user the plan. Launch a reader only after the user approves that plan. If Bare Agents is not installed, stop and ask the user.
