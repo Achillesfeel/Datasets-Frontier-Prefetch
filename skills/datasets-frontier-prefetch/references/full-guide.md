@@ -23,10 +23,10 @@ Start with the [short guide](../SKILL.md). From this skill folder use `python -I
 Write one Markdown file per question in `reports/`. Each `reports/NAME.md` produces `packets/NAME.md`. Add `--wide-bytes` to also get `packets/wide/NAME.md`, a second packet at that byte size from the same search.
 
 ```sh
-python -I -B scripts/meaning_packet.py --root project --reports-dir reports --out-dir packets --code-first --max-bytes 8000 --wide-bytes 24000 --keywords-only
+python -I -B scripts/meaning_packet.py --root project --reports-dir reports --out-dir packets --code-first --max-bytes 8000 --wide-bytes 24000
 ```
 
-Drop `--keywords-only` for local model discovery, or replace it with `--live-index LANE/index` for an open holder. Put reports and packets in the private folder described in [Safety](#safety). Read failed rows before continuing. Use [grouped questions](meaning-packets.md#grouped-questions) for several related lookups.
+This uses the local model on the fastest device, usually the GPU. Add `--live-index LANE/index` to search an open holder instead, or `--keywords-only` to skip the model. Put reports and packets in the private folder described in [Safety](#safety). Read failed rows before continuing. Use [grouped questions](meaning-packets.md#grouped-questions) for several related lookups.
 
 ## Code packet
 
@@ -75,7 +75,7 @@ When the answers come back, check the quotes with Prefetch's own `questions.py`.
 
 ## Keep a live project
 
-1. Ask the user before you open a lane. `lane.py open` starts a holder process. It keeps an embedding index in RAM and runs until `lane.py close`. Choose a lane directory inside the private folder described in [Safety](#safety). Name the model and the lane directory when you ask. After approval, run `lane.py open` with that model and lane directory. Continue only when `lane.py status` shows `held` true and `live` true. With `held` false the lane has a count only.
+1. Run `lane.py open`. It starts a local holder process that keeps an embedding index in RAM until `lane.py close`. It needs no approval, because the RAM and GPU it uses are on this computer. Choose a lane directory inside the private folder described in [Safety](#safety), and tell the user where it is. If the tree already has an open lane, share that one. Continue only when `lane.py status` shows `held` true and `live` true. With `held` false the lane has a count only.
 2. Ask `meaning_packet.py` for both widths or query `bridge.py` for a known line.
 3. Run `lane.py changed` and `lane.py check` before using a finding. A current holder re-reads the file for confirmation. Search and change lists still depend on size and modified time.
 4. Close only the lane you own. Inspect its closing page.

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.11.2
+
+- The example search now uses the graphics card by default. Earlier examples carried `--keywords-only`, which skips it. The scripts are unchanged: `--device auto` still picks the fastest device and falls back to the processor or to keywords.
+- The skill page says again to run text ranking on the GPU.
+- Opening a RAM index and using the GPU no longer ask for approval. Both are local. `--reserve`, which also keeps the computer awake, still does.
+- Chats that search one tree are told to share one lane and close it after, which saves RAM.
+
 ## 1.11.1
 
 - When the prefetch holder is running but does not answer in time, bridge.py now prints "live": true and "busy": true with a note to ask again, still with exit code 3, instead of saying the directory is not live.
