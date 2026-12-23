@@ -169,7 +169,8 @@ def test_c495_folder_name_with_a_backslash_or_colon_still_matches_its_manifest_o
     if os.name == "nt":
         raise unittest.SkipTest("Windows allows neither in a folder name")
     for folder in ("bge\\small", "x:bge"):
-        said = refusal(tmp_path / folder.replace("\\", "-").replace(":", "-"), monkeypatch, capsys, folder, folder, folder=folder)
+        base = tmp_path / folder.replace("\\", "-").replace(":", "-")
+        said = refusal(base, monkeypatch, capsys, folder, str(base / "models" / folder), folder=folder)    # refusal() stands in that folder
         assert said == "", said
 
 
