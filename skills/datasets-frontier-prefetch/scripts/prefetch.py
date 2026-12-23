@@ -17,17 +17,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from packet import read_list_file  # noqa: E402  (the one list-file decoder)
 
 REFUSED = "Supply a relative REST endpoint on the current GitHub host."
-RATE_LIMITED = re.compile(r"HTTP 429|rate limit", re.IGNORECASE)
+# The words alone are not enough: a 404 can say "Rate limiting is not enabled", and a jq error echoes the filter.
+RATE_LIMITED = re.compile(r"HTTP 429|\A(?=.*HTTP 403).*rate limit", re.IGNORECASE | re.DOTALL)
 SECONDARY_LIMIT = re.compile(r"secondary rate limit", re.IGNORECASE)
 RETRY_AFTER = re.compile(r"retry[- ]after\W{0,3}(\d+)", re.IGNORECASE)
 PLACEHOLDER = re.compile(r"[{}]|:(owner|repo|branch)\b", re.ASCII)  # gh fills {owner} and the older :owner
 DEADLINE_ERROR = "not finished before --deadline"
+TOO_DEEP = "GitHub CLI output is JSON nested too deeply to process."
 CALL_TIMEOUT = 90
 DEFAULT_DEADLINE = 110  # ends before a caller's 120-second tool timeout kills the batch with nothing printed
 MAX_DEADLINE = 2000000  # about 23 days, in place of "inf": the longest wait every platform's timers accept
 MAX_RETRY_WAIT = 60
 SECONDARY_WAIT = 60  # GitHub asks for at least a minute after a secondary limit that states no Retry-After
 LOOKUP_TIMEOUT = 10
+RETRY_ROOM = 2  # seconds a retry needs before the deadline, or the wait for it is pointless
 MAX_FAILED_LOOKUPS = 3  # lookups that fail, or that do not show the limit as spent
 
 
@@ -49,9 +52,9 @@ def endpoint(value):
     if (parsed.scheme or parsed.netloc or not re.match(r"[a-zA-Z0-9]", path) or "\\" in path
             or ".." in path.split("/") or path.rstrip("/").lower() == "graphql"):
         raise ValueError(REFUSED)
-    if PLACEHOLDER.search(value) or "{" in path or "}" in path:
+    if PLACEHOLDER.search(value):  # the raw text only: gh does not fill percent-encoded braces
         raise ValueError("Write the full OWNER/REPO: gh would fill {owner}, {repo} or :owner, :repo, :branch from the "
-                         "current folder. Write a literal colon there as %3A.")
+                         "current folder. Write a literal colon there as %3A. Write literal braces as %7B and %7D.")
     return value
 
 
@@ -116,13 +119,23 @@ class Limits:
                      for key in (name, "secondary") if key in self.holds]
         return max((item for item in found if item[0] > 0), default=None)
 
+    def pause(self, seconds):
+        """Record a stated Retry-After. GitHub states one for its secondary limit, so it holds every row."""
+        ends = time.monotonic() + seconds
+        with self.lock:
+            if ends > self.holds.get("secondary", (0,))[0]:
+                self.holds["secondary"] = (ends, f"A rate-limited reply calls for a wait of {seconds} seconds. "
+                                           "Try again after that.")
+
     def learn(self, gh, name, error, deadline_at):
         """Record a hold after a rate-limited reply. No hold is recorded when gh cannot show the limit as spent."""
         failed_at = time.monotonic()
         with self.locks[name], self.lock:
             if SECONDARY_LIMIT.search(error):  # rate_limit does not report this one, and asking counts against it
-                self.holds["secondary"] = (failed_at + SECONDARY_WAIT, "GitHub gives no reset time for a secondary "
-                                           f"rate limit. Wait at least {SECONDARY_WAIT} seconds before you try again.")
+                if failed_at + SECONDARY_WAIT > self.holds.get("secondary", (0,))[0]:  # keep a longer stated wait
+                    self.holds["secondary"] = (failed_at + SECONDARY_WAIT, "GitHub gives no reset time for a secondary "
+                                               f"rate limit. Wait at least {SECONDARY_WAIT} seconds before you try "
+                                               "again.")
                 return
             if self.holds.get(name, (0,))[0] > failed_at or self.looked_at >= failed_at:
                 return  # another worker has just asked
@@ -134,7 +147,7 @@ class Limits:
                 if self.holds.get(name, (0,))[0] <= failed_at:
                     self.empty_lookups[name] = self.empty_lookups.get(name, 0) + 1
             except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError,
-                    OverflowError):
+                    OverflowError, RecursionError):
                 self.failed_lookups += 1
             self.looked_at = time.monotonic()
 
@@ -203,7 +216,7 @@ def read_one(gh, path, jq, first_line=False, max_bytes=0, paginate=False, deadli
         hold = limits.hold(name)
         while hold:  # read again after each sleep: another worker's refusal may have moved the hold
             delay, secondary, why = hold
-            room = float("inf") if deadline_at is None else deadline_at - time.monotonic()
+            room = float("inf") if deadline_at is None else deadline_at - time.monotonic() - RETRY_ROOM
             if secondary or deadline_at is None:
                 room = min(room, MAX_RETRY_WAIT - waited)
             if delay > room:
@@ -248,17 +261,24 @@ def read_one(gh, path, jq, first_line=False, max_bytes=0, paginate=False, deadli
             found = RETRY_AFTER.search(error)
             if limited:
                 refused = code, error
-            if limited and not found:
+            if limited and found:
+                delay = int(found.group(1)) or 2 ** (attempt + 1)  # a stated 0 still gets the usual backoff
+                limits.pause(delay)
+                # A retry before the stated time is refused again, so a wait that does not fit is not shortened.
+                if (attempt < 3 and delay <= MAX_RETRY_WAIT - waited
+                        and (deadline_at is None or delay < deadline_at - time.monotonic() - RETRY_ROOM)):
+                    continue  # the top of the loop does the wait
+            elif limited:
                 limits.learn(gh, name, error, deadline_at)
                 hold = limits.hold(name)
                 if hold and attempt < 3:
                     continue  # the top of the loop waits for the reset, or stops when it is too far away
                 if hold:
                     error = f"{error} {hold[2]}"
-            if attempt < 3 and limited:
-                delay = min(int(found.group(1)) if found else 2 ** (attempt + 1), MAX_RETRY_WAIT - waited)
+            if attempt < 3 and limited and not found:
+                delay = min(2 ** (attempt + 1), MAX_RETRY_WAIT - waited)
                 # A wait that reaches the deadline leaves no time to retry, so gh's own error is returned now.
-                if delay > 0 and (deadline_at is None or delay < deadline_at - time.monotonic()):
+                if delay > 0 and (deadline_at is None or delay < deadline_at - time.monotonic() - RETRY_ROOM):
                     waited += delay
                     time.sleep(delay)
                     continue
@@ -286,6 +306,9 @@ def read_one(gh, path, jq, first_line=False, max_bytes=0, paginate=False, deadli
                 data = json.loads(raw) if raw.strip() else None
         except ValueError as exc:
             row.update(error=f"GitHub CLI output is not JSON: {exc}")
+            return row
+        except RecursionError:
+            row.update(error=TOO_DEEP)
             return row
         if not raw.strip():
             row["note"] = ("--jq produced no output: the filter may not fit this reply" if jq is not None
@@ -367,15 +390,22 @@ def main(argv=None):
     paths = [path for path, _ in entries]
     gh = find_gh()
     if not gh:
-        parser.error("GitHub CLI (gh) is unavailable in this task.")
+        parser.error("GitHub CLI (gh) is unavailable in this task: no executable gh in any absolute PATH folder. "
+                     "If gh works in your terminal, add its folder to the PATH of the program that starts this one. "
+                     f"PATH={os.environ.get('PATH', '')}")
     deadline_at = time.monotonic() + min(args.deadline, MAX_DEADLINE)
     rows = [None] * len(paths)
     limits = Limits()
 
     def emit(i, row):
+        try:  # inside a list, so the row is nested as deeply here as in the final print
+            text = json.dumps([{"index": i, **row}], allow_nan=False)[1:-1]
+        except RecursionError:
+            row = {"path": paths[i], "ok": False, "exit": 1, "data": None, "error": TOO_DEEP}
+            text = json.dumps({"index": i, **row}, allow_nan=False)
         rows[i] = row
         if args.jsonl:
-            print(json.dumps({"index": i, **row}, allow_nan=False), flush=True)
+            print(text, flush=True)
 
     pool = ThreadPoolExecutor(max_workers=min(args.jobs, len(paths)))
     try:
@@ -388,7 +418,12 @@ def main(argv=None):
             try:  # one second at a time, because Windows holds back Ctrl-C until a wait ends
                 for future in as_completed(pending, timeout=min(left, 1)):
                     pending.discard(future)
-                    emit(index[future], future.result())
+                    try:
+                        row = future.result()
+                    except Exception as exc:  # one failed worker must not lose the other rows
+                        row = {"path": paths[index[future]], "ok": False, "exit": 1, "data": None,
+                               "error": f"{type(exc).__name__}: {exc}"}
+                    emit(index[future], row)
             except FuturesTimeout:
                 if left <= 1:
                     break

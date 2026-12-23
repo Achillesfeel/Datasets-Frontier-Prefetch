@@ -10,6 +10,9 @@ import re
 import sys
 import warnings
 
+if sys.version_info < (3, 9):
+    sys.exit("questions.py needs Python 3.9 or newer")
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import packet
 import meaning_packet
@@ -22,12 +25,27 @@ def digest(text):
     return hashlib.sha256(text.encode("utf8")).hexdigest()
 
 
-def read(folder, name):
+def read(folder, name, newline=None):
     path = folder / name
     if (Path(name).name != name or not path.is_file() or path.is_symlink()
             or not path.resolve().is_relative_to(folder.resolve()) or packet.looks_secret(name)):
         raise ValueError(f"invalid or missing input file: {path}")
-    return path.read_text(encoding="utf8")
+    with path.open(encoding="utf8", newline=newline) as f:
+        return f.read()
+
+
+def read_packet(folder, name):
+    """Packet text with no carriage returns: CRLF is a line break, any other one becomes a space inside its line."""
+    return read(folder, name, newline="").replace("\r\n", "\n").replace("\r", " ")
+
+
+def packed_body(folder, task):
+    """Packet text whose digest matches the manifest, or None. Older releases turned a lone carriage return into a newline."""
+    body = read_packet(folder, task["packet"])
+    if digest(body) == task["sha256"]:
+        return body
+    body = read(folder, task["packet"])
+    return body if digest(body) == task["sha256"] else None
 
 
 def unique(pairs):
@@ -93,7 +111,7 @@ def pack(args):
     tasks = []
     for i, name in enumerate(names, 1):
         try:
-            body = read(source, name)
+            body = read_packet(source, name)
         except (OSError, ValueError) as exc:
             raise ValueError(f"cannot read packet {name} ({exc})") from None
         if not body.startswith(meaning_packet.MARKER + "\n") or "\n### " not in body:
@@ -139,14 +157,44 @@ def shown_in(body, rel, line, quote):
         for blk in section.split("\n### ")[1:])
 
 
+# Python tokens, loosely: a string (prefix, triple or single delimiter, closing delimiter), comment, continuation, word or mark.
+LEXEME = re.compile(r"""(\w*)(?:("{3}|'{3})(?:\\.|(?!\2)[^\\])*|(["'])(?:\\.|(?!\3)[^\\\n])*)(\2|\3)?"""
+                   r"|#[^\n]*|\\\n|\w+|\n|\S", re.DOTALL)
+
+
+def in_lone_string(lines, line):
+    """in_docstring for a file that does not parse. A string counts only when it is a whole statement on its own lines.
+    With a triple quote left open, inside and outside cannot be told apart, so every line is left as code."""
+    text = "\n".join(lines).replace("\r", " ")
+    start = sum(len(s) + 1 for s in lines[:line-1])
+    end = start + len(lines[line-1])
+    found, fresh, depth = False, True, 0
+    for token in LEXEME.finditer(text):
+        word = token[0]
+        if token[2] and not token[4]:
+            return False
+        if (fresh and token[4] and token[1].lower() in ("", "r", "u", "ur") and token.start() <= end and token.end() > start
+                and not text[token.end():].partition("\n")[0].partition("#")[0].strip()):
+            found = True
+        if word in ("def", "class"):
+            depth = 0                           # never valid inside brackets, so an earlier one was left open
+        elif word in ("(", "[", "{"):
+            depth += 1
+        elif word in (")", "]", "}"):
+            depth = max(depth - 1, 0)
+        fresh = word == "\n" and not depth
+    return found
+
+
 def in_docstring(lines, line):
     """True for a line that holds nothing but part of a Python string standing alone as a statement."""
+    lines = [s.removesuffix("\r") for s in lines]    # a CRLF ending would break a backslash continuation
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             tree = ast.parse("\n".join(lines).replace("\r", " "))
     except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return False
+        return in_lone_string(lines, line)
     for node in ast.walk(tree):
         if (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
                 and node.lineno <= line <= node.end_lineno):
@@ -217,7 +265,7 @@ def examine(root, body, reply):
     lines = packet.text_lines(packet.decode((root / safe).read_bytes())[0])
     if line > len(lines):
         raise Unverified("source line changed since packing")
-    source = lines[line-1]
+    source = lines[line-1].replace("\r", " ")    # as read_packet shows it
     if source.strip() != quote.strip() and not (len(source) > packet.MAX_LINE_CHARS and quote.strip() in (
             packet.clip(source).strip(), source[:packet.MAX_LINE_CHARS].strip())):
         raise Unverified("source line changed since packing")
@@ -248,9 +296,9 @@ def parse_group(raw, expected):
 
 
 def decide(args, task, reply, text):
-    body = read(args.source, task["packet"])
-    if digest(body) != task["sha256"]:
-        raise ValueError("packet changed")
+    body = packed_body(args.source, task)
+    if body is None:
+        raise ValueError("packet changed; pack it again")
     if f"QUESTION {task['id']}\n{body}" not in text:
         raise ValueError("manifest id does not match this packet in the generated input")
     if reply.get("status") == "needs_context":
@@ -283,11 +331,12 @@ def check_input(args, tasks, steps, text):
     blocks = []
     for task in tasks:
         try:
-            body = read(args.source, task["packet"])
+            body = packed_body(args.source, task)
         except (OSError, ValueError) as exc:
             raise ValueError(f"{refusal}cannot read original packet {task['packet']} ({exc})") from None
-        if digest(body) != task["sha256"]:
-            raise ValueError(f"{refusal}original packet {task['packet']} changed")
+        if body is None:
+            raise ValueError(f"{refusal}original packet {task['packet']} changed; "
+                             "pack it again")
         blocks.append(f"QUESTION {task['id']}\n{body}")
     if text != "\n\n".join(blocks):
         raise ValueError(refusal + "generated input differs from the original numbered questions")

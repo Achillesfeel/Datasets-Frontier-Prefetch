@@ -113,7 +113,7 @@ The script can use BGE small and Jina code together. Check the probe’s `will_u
 
 Without `--vector-cache`, a one-off run that ranks by meaning embeds the whole project once per model. Add `--vector-cache DIR` when you will run the same project again, such as a trial report and then the full batch.
 
-- `DIR` gets one file per model with vectors and digests, no project text or paths. Vectors can still hint at the code, so keep `DIR` as private as the project. Delete it at any time.
+- `DIR` gets one file for each combination of model, device, `--batch` and runtime version. It holds vectors and digests, no project text or paths. Vectors can still hint at the code, so keep `DIR` as private as the project. Delete it at any time.
 - Each row gains `vectors`, with the numbers `embedded` and `reused`.
 - An unchanged project gets the same vectors back, so the ranking is the same. After an edit, a graphics card may round new vectors differently in the last digits, which could swap two chunks that are almost tied. The text in a packet always comes from the files on disk.
 - Another model, device, `--batch` or runtime version starts its own file.

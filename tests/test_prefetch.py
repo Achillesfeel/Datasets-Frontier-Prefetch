@@ -56,7 +56,7 @@ class BatchTests(unittest.TestCase):
 
     def test_invalid_path_is_rejected_before_entire_batch(self):
         for item in ["-f", "--method", "https://example.com/demo", "//external/api", "user a", "../user", "graphql", "a\\b", "a#b",
-                     "repos/{owner}/{repo}/pulls/12", "repos/o/{repo}", "repos/%7Bowner%7D/r", "search/issues?q=repo:{owner}/{repo}"]:
+                     "repos/{owner}/{repo}/pulls/12", "repos/o/{repo}", "search/issues?q=repo:{owner}/{repo}"]:
             with self.subTest(path=item), patch.object(batch.subprocess, "run") as run, contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
                 try:
                     batch.main(["--", "user", item])

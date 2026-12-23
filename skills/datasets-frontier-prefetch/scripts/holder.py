@@ -11,6 +11,8 @@ It loads the index from its SSD copy (never the project), then stays up. While i
     confirm does not rely on it: it reads the file itself every time, without embedding anything.
 It listens on this computer only, needs the token from LIVE.json, changes nothing in ROOT, and never loads a file
 that looks like a secret. Use bridge.py to talk to it.
+On Windows, LIVE.json and its token are protected only by the access rights of the INDEX folder: keep INDEX where
+other users of the computer cannot read. Elsewhere the file is readable by its owner only.
 """
 import argparse
 from collections import Counter
@@ -282,7 +284,7 @@ class Held:
                 r = self.files.get(rel)
                 if not r or (r["s"], r["m"]) != (size, mtime):
                     changed.append(rel)
-            if skipped["inaccessible"] and not self.root.is_dir():
+            if not self.root.is_dir():                     # whatever the walk counted: a missing root does not show files are gone
                 raise OSError("the project folder cannot be reached; the index is kept as it was")
             gone = [rel for rel in before if rel not in seen]
             if skipped["inaccessible"]:                    # a folder that could not be listed does not show its files are gone
@@ -320,8 +322,10 @@ class Held:
     def readable(self, rel):
         """May the holder read this path? Only what a refresh would index: inside the root, no secret name or folder,
         a code or text type, not too big. Anything else is refused before the disk is touched."""
-        if not rel or "\\" in rel or rel.startswith("/") or ":" in rel or "\x00" in rel:
-            return False                                   # backslashes, UNC, absolute and drive paths, a NUL: refused unread
+        if not rel or rel.startswith("/") or "\x00" in rel:
+            return False                                   # absolute paths, a NUL: refused unread
+        if ("\\" in rel or ":" in rel) and (os.name == "nt" or rel not in self.files):
+            return False                                   # backslashes, UNC, drives, streams; off Windows an indexed name may hold either
         parts = rel.split("/")
         if any(p in ("", ".", "..") for p in parts):
             return False
@@ -329,7 +333,7 @@ class Held:
             return False
         if Path(rel).suffix.lower() not in mp.CODE:
             return False
-        if rel not in self.files and any(p.lower() in mp.folder_packet.packet.SKIP_FOLDERS for p in parts[:-1]):
+        if rel not in self.files and any(s in mp.folder_packet.packet.SKIP_FOLDERS for p in parts[:-1] for s in (p, p.lower())):
             return False                                   # an indexed file is in a folder such as Venv, which no refresh skips
         try:                                               # RuntimeError: a symlink loop, on Python 3.12 and earlier
             p = (self.root / rel).resolve()
@@ -347,7 +351,8 @@ class Held:
 
     def spelled(self, rel):
         """This path as the disk spells it: Windows opens SRC/Main.py as src/main.py, which must not get a second record."""
-        rel = rel.replace("\\", "/")
+        if rel not in self.files:                          # on Linux and macOS a backslash can be part of a file name
+            rel = rel.replace("\\", "/")
         if rel in self.files:
             return rel
         if not self.readable(rel):
@@ -376,7 +381,7 @@ class Held:
         """An indexed file in a folder such as Venv, asked for as venv: readable() refuses that spelling unread, so the
         disk never respells it. The indexed path that is the same file on disk is returned, else rel as it came."""
         low = rel.lower()
-        if not any(p in mp.folder_packet.packet.SKIP_FOLDERS for p in low.split("/")[:-1]):
+        if not any(s in mp.folder_packet.packet.SKIP_FOLDERS for p in rel.split("/")[:-1] for s in (p, p.lower())):
             return rel
         with self.lock:
             same = [k for k in self.files if k.lower() == low]
@@ -502,6 +507,7 @@ class Held:
             if not places:
                 continue
             rel, a, b = places[0]
+            rel = rel.encode("utf-8", "backslashreplace").decode("utf-8")    # a POSIX name that is not UTF-8 holds lone surrogates
             more = f"   (identical in {len(places) - 1} other places)" if len(places) > 1 else ""
             block = f"\n### {rel} lines {a}-{b}{more}\n" + "\n".join(f"{a + k:5}  {mp.code_packet.clip(s)}" for k, s in enumerate(body_of(self.texts[i]).split("\n"))) + "\n"
             if len(text.encode("utf-8")) + len(block.encode("utf-8")) > limit:
@@ -688,14 +694,41 @@ def start(a):
     note_lock = threading.Lock()
     done = threading.Event()                                # set on stop: the keepers end and LIVE.json is not written again
 
-    def note():
+    tmp_name = f"LIVE.json.{secrets.token_hex(4)}.tmp"       # its own: two holders on one index must not share it
+
+    def other_holder():
+        """Must LIVE.json be left alone? Yes when it is the notice of another holder that started no earlier than this one
+        and still answers on its port, or when it cannot be read just now."""
+        try:
+            said = (d / "LIVE.json").read_text(encoding="utf-8")
+        except (FileNotFoundError, ValueError):             # none, or not text: write a good one
+            return False
+        except OSError:
+            return True                                     # being replaced or scanned: skip this write, the next one looks again
+        try:
+            n = json.loads(said)
+            if n["token"] == ticket or n.get("started_ns", started_ns) < started_ns or n["port"] == server.server_address[1]:    # this port is ours: the other has ended
+                return False
+            with socket.create_connection(("127.0.0.1", n["port"]), timeout=0.5) as probe:
+                return probe.getsockname() != probe.getpeername()    # Linux can connect a free port to itself
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            return False
+
+    def note(first=False):
+      """Write LIVE.json. The newest holder takes it at its start; an older one leaves it alone while that one is up."""
       with note_lock:                                       # the request handler and the card keeper both write it
-        if done.is_set():
+        if done.is_set() or (not first and other_holder()):
             return
         n = {"pid": os.getpid(), "port": server.server_address[1], "token": ticket, "root": str(Path(a.root).resolve()),
-             "reserved": res.notes, "loaded_in_seconds": round(held.load_seconds, 1), "since": since, **held.status()}
-        tmp = d / "LIVE.json.tmp"
-        tmp.unlink(missing_ok=True)                         # one left by a killed holder would keep its own mode
+             "reserved": res.notes, "loaded_in_seconds": round(held.load_seconds, 1), "since": since, "started_ns": started_ns, **held.status()}
+        for left in d.glob("LIVE.json*.tmp"):               # a killed holder's holds a token; a recent one may be in use
+            try:
+                if time.time() - left.stat().st_mtime > 60:
+                    left.unlink()
+            except OSError:
+                pass
+        tmp = d / tmp_name
+        tmp.unlink(missing_ok=True)                         # one left by a failed write would keep its own mode
         with open(tmp, "w", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as fh:    # it holds the token
             fh.write(json.dumps(n, indent=1))
         replace_file(tmp, d / "LIVE.json")
@@ -705,7 +738,9 @@ def start(a):
         try:
             if json.loads((d / "LIVE.json").read_text(encoding="utf-8"))["token"] != ticket:
                 return
-        except (OSError, ValueError, KeyError, TypeError):
+        except FileNotFoundError:
+            return
+        except (ValueError, KeyError, TypeError):           # any other OSError goes to the caller: whose notice it is cannot be told
             pass
         (d / "LIVE.json").unlink(missing_ok=True)
 
@@ -769,8 +804,8 @@ def start(a):
             self.wfile.write(head + data)
 
     server.RequestHandlerClass = Handler
-    since = time.strftime("%Y-%m-%d %H:%M:%S")
-    note()
+    since, started_ns = time.strftime("%Y-%m-%d %H:%M:%S"), time.time_ns()     # the second does not jump with daylight saving
+    note(first=True)
     ram = held.ram_mb()
     print(f"LIVE: {len(held.files):,} files, {len(held.hashes):,} chunks in {ram:,.0f} MB of RAM (limit {a.ram_mb:,} MB), loaded from the SSD copy in "
           f"{held.load_seconds:.1f}s, card {held.device}, port {server.server_address[1]}" + (" | OVER THE RAM LIMIT" if ram > a.ram_mb else ""), flush=True)

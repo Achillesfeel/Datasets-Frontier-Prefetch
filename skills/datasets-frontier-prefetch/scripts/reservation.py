@@ -12,10 +12,12 @@ On systems that are not Windows it reserves nothing and says so. File records ar
 import ctypes
 import errno
 import os
+import threading
 from pathlib import Path
 
 GENERIC_READ, FILE_APPEND_DATA = 0x80000000, 0x0004
 SHARE_READ = 0x1
+DELETE, SHARE_ALL, SHARING_VIOLATION = 0x00010000, 0x7, 32
 OPEN_EXISTING, OPEN_ALWAYS = 3, 4
 INVALID = ctypes.c_void_p(-1).value
 QUOTA_LIMITS_HARDWS_MIN_ENABLE, QUOTA_LIMITS_HARDWS_MAX_DISABLE = 0x1, 0x8
@@ -29,6 +31,8 @@ class Reservation:
         self.windows = os.name == "nt"
         self.append_handle = None
         self.append_name = "files.jsonl"
+        self.unheld = {}                        # file name -> its current "is not reserved" note
+        self.awake = None                       # (thread, stop event) while the sleep request is in force
         self.notes = []                         # what took effect and what did not; the holder shows it in LIVE.json
         if self.windows:
             self.k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -47,10 +51,15 @@ class Reservation:
         if not self.windows or name in self.handles:
             return
         h = self.k32.CreateFileW(str(self.dir / name), GENERIC_READ, SHARE_READ, None, OPEN_EXISTING, 0, None)
+        code = ctypes.get_last_error()
+        old = self.unheld.pop(name, None)       # a retry replaces what the last try said
+        if old in self.notes:
+            self.notes.remove(old)
         if h and h != INVALID:
             self.handles[name] = h
         else:
-            self.notes.append(f"{name} is not reserved (Windows error {ctypes.get_last_error()}): other programs can change it")
+            self.unheld[name] = f"{name} is not reserved (Windows error {code}): other programs can change it"
+            self.notes.append(self.unheld[name])
 
     def hold_all(self):
         for p in sorted(self.dir.iterdir()):
@@ -93,9 +102,26 @@ class Reservation:
         return ok
 
     def stay_awake(self):
-        if self.windows:
-            self.k32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+        """Windows ties the request to the thread that makes it, so one thread of our own makes, keeps and clears it."""
+        if not self.windows or self.awake:
+            return
+        ready, stop, accepted = threading.Event(), threading.Event(), []
+
+        def keep():
+            accepted.append(bool(self.k32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)))
+            ready.set()
+            if accepted[0]:
+                stop.wait()
+                self.k32.SetThreadExecutionState(ES_CONTINUOUS)
+
+        thread = threading.Thread(target=keep, name="stay-awake", daemon=True)
+        thread.start()
+        ready.wait()
+        if accepted[0]:
+            self.awake = (thread, stop)
             self.notes.append("sleep: the computer will not sleep while the holder is live")
+        else:
+            self.notes.append("sleep: Windows refused the request: the computer can sleep while the holder is live")
 
     def release(self):
         if not self.windows:
@@ -103,15 +129,34 @@ class Reservation:
         for h in list(self.handles.values()) + ([self.append_handle] if self.append_handle else []):
             self.k32.CloseHandle(h)
         self.handles, self.append_handle = {}, None
-        self.k32.SetThreadExecutionState(ES_CONTINUOUS)
+        if self.awake:
+            thread, stop = self.awake
+            self.awake = None
+            stop.set()
+            thread.join(5)
 
 
 def blocked(path):
-    """True when writing to this existing file is refused: the test that a reservation holds. It creates nothing."""
+    """True when writing to this existing file is refused and an open handle also bars rename and delete: the test that
+    a reservation holds. A file that is only read-only is not reserved. Windows does not say whose handle it is.
+    It creates, changes and deletes nothing."""
     if not Path(path).is_file():
         return False
     try:
         with open(path, "r+b"):
             return False
     except OSError:
-        return True
+        if os.name != "nt":                     # nothing is ever reserved here: the refusal is only a permission
+            return False
+    # open() hides the Windows error code, so ask directly. DELETE access is what a rename or delete needs, and a
+    # read-only attribute does not refuse it; opening with it deletes nothing.
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = ctypes.c_void_p
+    k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+                                ctypes.c_uint32, ctypes.c_void_p]
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    h = k32.CreateFileW(str(path), DELETE, SHARE_ALL, None, OPEN_EXISTING, 0, None)
+    if h and h != INVALID:
+        k32.CloseHandle(h)
+        return False
+    return ctypes.get_last_error() == SHARING_VIOLATION

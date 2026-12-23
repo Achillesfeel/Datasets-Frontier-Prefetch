@@ -84,7 +84,7 @@ def names_a_file(path, line):
         return True
     if looks_secret(name):
         # Listed so the reader sees it was left out. The bare words are prose far more often than a file name.
-        return path.lower() not in ("secrets", "credentials") or line is not None
+        return path.lower() not in ("secrets", "credentials", "deploy_key") or line is not None
     if line is not None and "." not in name.lstrip(".") and any(c.isalpha() for c in name):
         return True  # tools/launch:7 or x:3, but not 12:30
     stem, dot, ext = name.rpartition(".")
@@ -112,7 +112,23 @@ def looks_secret(name):
 def secret_path(parts):
     """True when the file name looks like a secret or any folder on the way is a secret folder."""
     parts = [p for p in parts if p not in ("", ".")]
-    return bool(parts) and (looks_secret(parts[-1]) or any(p.lower() in SECRET_FOLDERS for p in parts[:-1]))
+    # macOS can open a file's fork as <file>/..namedfork/data, so the name before ..namedfork is a file name too.
+    names = parts[-1:] + [p for p, after in zip(parts, parts[1:]) if after.lower() == "..namedfork"]
+    return any(looks_secret(p) for p in names) or any(p.lower() in SECRET_FOLDERS for p in parts[:-1])
+
+
+LINK_RX = re.compile(r"\]*(?<=\])(?:\(|:[ \t]+)<?")  # between a Markdown link's label and its target
+
+
+def unwrap(path):
+    """path without brackets put around it, as in [app.py] or [[app.py]]; a name such as [id].tsx keeps its own."""
+    for _ in range(4):  # a limit, so a long run of brackets stays cheap
+        extra = path.count("[") - path.count("]")
+        first, last = path.startswith("[") and extra >= 0, path.endswith("]") and extra <= 0
+        if "][" in path or not (first and last if extra == 0 else first or last):
+            break
+        path = path[first:len(path) - last]
+    return path
 
 
 def mentions(text):
@@ -121,10 +137,23 @@ def mentions(text):
     # A combining mark is not \w, so a decomposed name (e + U+0301, as ls and Finder give) is scanned with each
     # mark as '_'. The lengths match, so the path is still taken from the brief exactly as written.
     scan = "".join("_" if unicodedata.combining(c) else c for c in text)
+    label_lines = {}  # where a link's target starts -> the line its label gives
     for m in PATH_RX.finditer(scan):
-        path = text[m.start(1):m.end(1)].rstrip(".")
-        line = int(m.group(2)) if m.group(2) else None
+        path = unwrap(text[m.start(1):m.end(1)].rstrip(".")).rstrip(".")
+        line = int(m.group(2)) if m.group(2) else label_lines.get(m.start())
         if names_a_file(path, line):
+            link = LINK_RX.match(scan, m.end())
+            target = link and PATH_RX.match(scan, link.end())
+            if target:
+                goal = text[target.start(1):target.end(1)].rstrip(".")
+                same, label = (re.sub(r"\A(?:\./)+", "", s.replace("\\", "/")) for s in (goal, path))
+                if same.rpartition("/")[2] == label.rpartition("/")[2]:
+                    label_lines[target.start()] = line    # the target gets the label's line, unless it gives its own
+                    inside = not re.match(r"/|[A-Za-z]:", same) and ".." not in same.split("/")
+                    # The label itself is dropped only when the target says the same and can be read from the root. One with
+                    # its own folder or another line is kept: an absolute target, or a ../ that leaves the root, is not read.
+                    if inside and (label in (same, same.rpartition("/")[2])) and (line is None or not target.group(2) or int(target.group(2)) == line):
+                        continue
             found.append((f"{path}:{line}" if line else path, path, line))
     return found
 
@@ -148,11 +177,11 @@ def locate(root, path):
     try:
         if not target.is_file():
             return None, "not found"
-    except OSError as exc:  # a name longer than the file system takes, before Python 3.14
-        if exc.errno != errno.ENAMETOOLONG:
-            raise
-        return None, "not found"
-    size = target.stat().st_size
+        size = target.stat().st_size
+    except OSError as exc:
+        if exc.errno != errno.ENAMETOOLONG:  # a folder that may be listed but not entered, say
+            return None, f"cannot be read ({exc.strerror or exc})"
+        return None, "not found"  # a name longer than the file system takes, before Python 3.14
     if size > MAX_FILE_BYTES:
         return None, f"too large ({size} bytes; the limit is {MAX_FILE_BYTES})"
     return rel.as_posix(), None
@@ -233,6 +262,12 @@ class Batch:
             self.places.clear()
             self.matched.clear()
             self.room = 16_000_000
+        return self.tree
+
+    def refresh(self):
+        """List the same root again, for this brief's tests and for later briefs."""
+        self.tree = walk(self.root)
+        self.matched.clear()
         return self.tree
 
     def test_paths(self, globs):
@@ -359,7 +394,7 @@ def build(root, brief, commands, span, globs, max_bytes, clock, batch=None):
     root = root.resolve()
     listed_before = bool(batch) and batch.root == root
     tree = batch.tree_for(root) if batch else walk(root)
-    found = gather(root, tree, named, refresh=listed_before)
+    found = gather(root, tree, named, refresh=listed_before, batch=batch)
     if not found.wanted:
         if not (found.missing or found.skipped):  # only prose labels such as Step:2, which gather leaves out
             raise ValueError("the brief names no file (write each as path or path:line)")
@@ -425,19 +460,33 @@ class Found:
         self.skipped = {}  # as written -> why it is left out
 
 
-def gather(root, tree, named, refresh=False):
+def same_name(tree, name, exact):
+    """The listed paths with that file name. When none is spelled exactly so, and unless exact is set,
+    those whose name differs only in letter case or Unicode form."""
+    hits = [p for p in tree if p.rpartition("/")[2] == name]
+    if hits or exact:
+        return hits
+
+    def key(text):  # lower(), not casefold(), which also makes a sharp s equal to ss
+        return unicodedata.normalize("NFC", text).lower()
+
+    wanted = key(name)
+    return [p for p in tree if key(p.rpartition("/")[2]) == wanted]
+
+
+def gather(root, tree, named, refresh=False, batch=None):
     found = Found()
     for written, path, line in named:
         rel, reason = locate(root, path)
         fallback = reason == "not found"
         if fallback:
             name = re.split(r"[/\\]", path)[-1]
-            hits = [p for p in tree if p.rpartition("/")[2] == name]
             # Bare prose labels such as Step:2 are not missing source files, and not worth a fresh listing.
             label = path == name and "." not in name and name not in BARE_NAMES
+            hits = same_name(tree, name, exact=label)
             if refresh and (hits or not label):
-                tree, refresh = walk(root), False
-                hits = [p for p in tree if p.rpartition("/")[2] == name]
+                tree, refresh = (batch.refresh() if batch else walk(root)), False
+                hits = same_name(tree, name, exact=label)
             if not hits and label:
                 continue
             if len(hits) != 1:
@@ -451,7 +500,10 @@ def gather(root, tree, named, refresh=False):
             found.direct.add(rel)
         if rel is not None:
             if rel not in found.loaded:
-                found.loaded[rel] = read_lines(root / rel)
+                try:
+                    found.loaded[rel] = read_lines(root / rel)
+                except OSError as exc:  # listed as left out, like a binary file
+                    found.loaded[rel] = None, f"cannot be read ({exc.strerror or exc})", False
             reason = found.loaded[rel][1]
         if reason:
             found.skipped.setdefault(written, reason)
@@ -563,7 +615,12 @@ def is_packet(path, marker=MARKER):
 
 
 def write_packet(out, data):
-    """Put the complete packet in place in one step, so an interrupted write leaves the old one."""
+    """Put the complete packet in place in one step, so an interrupted write leaves the old one.
+
+    The exception is when that step is refused: the old packet is then rewritten in place, so a reader can see a
+    part of the new one, and an interrupted write can leave the file empty or cut short. make_packet accepts an
+    empty file, so a later run can replace it.
+    """
     out = Path(os.path.realpath(out))  # a link keeps pointing at its target
     if not on_windows() and out.exists() and not out.stat().st_mode & 0o222:
         # root ignores mode bits, so the open below would not refuse a read-only packet
@@ -612,7 +669,8 @@ def make_packet(index, item, clock, batch=None):
     try:
         if out.exists() and brief.exists() and out.samefile(brief):
             raise ValueError(f"refusing to replace {out}: it is the brief itself; give another --out")
-        if out.exists() and not (out.is_file() and is_packet(out)):
+        # An interrupted write_packet can leave an empty file, and replacing one loses nothing.
+        if out.exists() and not (out.is_file() and (out.stat().st_size == 0 or is_packet(out))):
             raise ValueError(f"refusing to replace {out}: it is not a packet this script wrote")
         text, files, tests, dropped, warning, named = build(Path(item["root"]), brief, item["commands"], item["span"],
                                                      item["tests"], item["max_bytes"], clock, batch)

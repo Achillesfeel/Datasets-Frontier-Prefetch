@@ -26,7 +26,7 @@ Write one Markdown file per question in `reports/`. Each `reports/NAME.md` produ
 python -I -B scripts/meaning_packet.py --root project --reports-dir reports --out-dir packets --code-first --max-bytes 8000 --wide-bytes 24000 --keywords-only
 ```
 
-Drop `--keywords-only` for local model discovery, or replace it with `--live-index LANE/index` for an open holder. Keep reports and outputs outside the project. Read failed rows before continuing. Use [grouped questions](meaning-packets.md#grouped-questions) for several related lookups.
+Drop `--keywords-only` for local model discovery, or replace it with `--live-index LANE/index` for an open holder. Put reports and packets in the private folder described in [Safety](#safety). Read failed rows before continuing. Use [grouped questions](meaning-packets.md#grouped-questions) for several related lookups.
 
 ## Code packet
 
@@ -48,6 +48,8 @@ A reader with no tools cannot open the file. Give it the packet in its prompt an
 
 ## Folder packet
 
+A folder packet answers "what is this and what matters in it".
+
 ```bash
 python -I -B "scripts/folder_packet.py" --out-dir packets "<folder 1>" "<folder 2>"
 ```
@@ -56,24 +58,33 @@ Open `packets/<folder name>.md`. The default 300,000-byte packet lists a two-lev
 
 When this chat will read the packet itself, pass `--max-bytes 60000`. A chat carries what it reads on every later call.
 
-In the steps, ask the reader to say what it could not tell from what it was shown. A folder packet answers "what is this and what matters in it".
+When you give a folder packet to [another AI reader](#ask-a-reader), add this line to its prompt file:
+
+> Say what you could not tell from the packet.
 
 ## Ask a reader
 
-Prefetch launches no reader. The chat that launches the readers runs these scripts. The readers get the packet in their prompt and need neither this skill nor a tool. Use [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents) to plan one if the task needs judgement. For a single packet, pass `--packet` and `--prompt-file` to its `run_oneshot.py`. Use `--plan` first with the approved model and per-reader budget. Groups return arrays, so leave out `--contract`. Check their quotes with `questions.py check`. Never treat a matching quote as proof of the interpretation.
+Prefetch launches no reader. The chat that launches the readers runs these scripts. The readers get the packet in their prompt and need neither this skill nor a tool.
+
+If the task needs judgement, use `run_oneshot.py` from [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents). Use `--plan` first, with the approved model and per-reader budget. Launch a reader only after that.
+
+- For a single packet, pass `--packet` and `--prompt-file`.
+- For a group of questions, leave out `--contract`, because the reader returns an array.
+
+When the answers come back, check the quotes with Prefetch's own `questions.py`. Run `python -I -B scripts/questions.py --help` from this skill folder to see its arguments. A matching quote does not prove the interpretation.
 
 ## Keep a live project
 
-1. Ask the user before you open a lane. `lane.py open` starts a holder process. It keeps an embedding index in RAM and runs until `lane.py close`. Name the model and the lane directory when you ask. After approval, run `lane.py open` with that model and a lane directory outside the project. Continue only when `lane.py status` shows `held` true and `live` true. With `held` false the lane has a count only.
+1. Ask the user before you open a lane. `lane.py open` starts a holder process. It keeps an embedding index in RAM and runs until `lane.py close`. Choose a lane directory inside the private folder described in [Safety](#safety). Name the model and the lane directory when you ask. After approval, run `lane.py open` with that model and lane directory. Continue only when `lane.py status` shows `held` true and `live` true. With `held` false the lane has a count only.
 2. Ask `meaning_packet.py` for both widths or query `bridge.py` for a known line.
 3. Run `lane.py changed` and `lane.py check` before using a finding. A current holder re-reads the file for confirmation. Search and change lists still depend on size and modified time.
-4. Close only the lane you own. Inspect its closing page. Keep the SSD data private.
+4. Close only the lane you own. Inspect its closing page.
 
 See [live directory](live-directory.md) for the lower-level `count.py`, `index.py`, `holder.py` and `bridge.py` commands.
 
 ## Safety
 
-Check the source root, reports, briefs and file lists before use. Keep outputs and indexes in a separate private directory.
+Check the source root, reports, briefs and file lists before use. Keep reports, packets, other outputs, lane directories and indexes in a private folder outside the project. Private means only you can read it.
 
 The [exclusions](packets.md#secrets) cover names such as `.env`, `*.pem`, `*.key`, `credentials*` and `token.json`, plus folders such as `credentials`, `.ssh`, `.aws`, `.gnupg` and `.kube` below the root. They do not redact the contents of reports, explicit inputs or ordinary source files. Inspect each packet before sharing it.
 
@@ -83,9 +94,15 @@ The [exclusions](packets.md#secrets) cover names such as `.env`, `*.pem`, `*.key
 python -I -B "scripts/prefetch.py" --jq .state "repos/OWNER/REPO/pulls/NUMBER1" "repos/OWNER/REPO/pulls/NUMBER2"
 ```
 
-For commit metadata already in a clone, use [local Git](local-git.md) instead.
+`prefetch.py` runs `gh api` GET requests in parallel through the existing `gh` login.
 
-It runs `gh api` GET requests in parallel through the existing `gh` login, waits for a spent rate limit only when the reset fits the deadline, pages with `--paginate`, caps response size, stops at a deadline, and returns results in input order by default. With `--jsonl`, rows arrive as they finish. Each failed request has its own row.
+- Results come back in input order by default. With `--jsonl`, rows arrive as they finish.
+- Each failed request has its own row.
+- `--paginate` fetches further pages.
+- `--max-bytes` caps response size.
+- `--deadline` sets when it stops. If the rate limit is spent, it waits only when the reset comes before the deadline.
+
+What to do:
 
 - Run the batch directly. See [GitHub reads](github-reads.md#read-a-batch) for what to do when `gh` is missing or logged out.
 - Write the full `owner/repo` in every endpoint, and check each row before depending on it.

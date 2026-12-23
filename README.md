@@ -61,7 +61,12 @@ python -I -B skills/datasets-frontier-prefetch/scripts/lane.py open skills/datas
 python -I -B skills/datasets-frontier-prefetch/scripts/lane.py status demo-lane
 ```
 
-`open` can exit 0 without a held index. Check both `held` and `live` in the status before using it. `held` false means the lane has a count only, and `why_not_held` gives the reason. `live` shows whether the holder answers now. Run new questions against the index while the background holder is up. The GPU can unload between batches while the index stays in RAM.
+`open` can exit 0 without a held index, so check `held` and `live` in the status:
+
+- **Both true:** run the block below. You can run new questions while the holder is up.
+- **Either false:** run only the `close` command from the block below. Then search with the `--keywords-only` command in [Try the search](#try-the-search).
+
+The lane is the `demo-lane` folder. The holder is the background process that keeps the index in RAM. `held` false means the lane has a count only, and `why_not_held` gives the reason. `live` false means the holder does not answer now. The GPU can unload between batches while the index stays in RAM.
 
 ```sh
 python -I -B skills/datasets-frontier-prefetch/scripts/meaning_packet.py --root skills/datasets-frontier-prefetch/scripts --live-index demo-lane/index --report benchmarks/question.md --out-dir live-packets --code-first
@@ -101,4 +106,4 @@ Already using the earlier marketplace? Switch from the earlier `prefetch` plugin
 
 Run `python -m pytest -q tests` from the repo with pytest installed. The tests use local fixtures. Check the skip summary for platform and model requirements.
 
-**1.11.0** · [Skill](skills/datasets-frontier-prefetch/SKILL.md) · [Changelog](CHANGELOG.md) · [Earlier public source](https://github.com/Achillesfeel/prefetch/tree/aa5040fb8cb668f6bb3499e2491892052063fe65) · [MIT licence](LICENSE)
+**1.11.1** · [Skill](skills/datasets-frontier-prefetch/SKILL.md) · [Changelog](CHANGELOG.md) · [Earlier public source](https://github.com/Achillesfeel/prefetch/tree/aa5040fb8cb668f6bb3499e2491892052063fe65) · [MIT licence](LICENSE)

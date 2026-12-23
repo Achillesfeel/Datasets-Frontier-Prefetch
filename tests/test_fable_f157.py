@@ -45,8 +45,8 @@ def test_f157_build_stops_while_starved_and_next_build_carries_on(tmp_path, monk
         try:
             index.build(types.SimpleNamespace(root=str(tmp_path), index=str(out), model="m", max_tokens=256,
                                               token_budget=4096, readers=1, seconds=seconds, meter=0))
-        except ValueError as exc:
-            error = str(exc)
+        except (ValueError, SystemExit) as exc:
+            error = "cannot cut" if "cannot cut" in str(exc) else str(exc)
         held.set()
         return list(added), error
 

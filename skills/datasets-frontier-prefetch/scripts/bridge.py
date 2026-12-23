@@ -12,9 +12,11 @@ the project. The holder searches its index but reads the current file from disk 
   bridge.py INDEX refresh                             fold in what changed on disk, now
 
 INDEX can be left out when the PREFETCH_LIVE variable names it. Paths are relative to the live directory, with
-forward slashes. Exit 0 with an answer, 2 for bad usage (too many arguments too: a quote the shell split up is never
-checked in part) or an --out that cannot be written, 3 when the directory is not live, 4 when the holder refused or
-gave an answer this cannot read.
+forward slashes. Exit 0 with an answer, 2 for bad usage (too many arguments too: confirm never checks a part of a quote
+the shell split up) or an --out that cannot be written, 3 when the directory is not live
+or its reply is not whole JSON, 3 also when the holder is still working and did not answer in time (it then prints
+"live": true, "busy": true: ask again, do not start a second holder), 4 when the holder refused or gave an answer this cannot read. Put quotes around the text of find and ask: if the shell splits it, a word in it that
+reads like a flag can be taken as one.
 """
 import json
 import os
@@ -27,6 +29,10 @@ TAKES = {"status": 0, "confirm": 3, "lines": 3, "find": 1, "ask": 1, "copies": 1
 FLAGS = {"find": ("--limit",), "ask": ("--max-bytes", "--out")}
 
 
+class Busy(OSError):
+    """The connection to the holder was made, but its answer did not come in time."""
+
+
 def post(port, token, path, payload):
     """(status, body) from the holder on this computer. A plain socket: it starts far quicker than urllib.request, which
     is most of a call's time, and it never goes through a proxy, so the token stays on the machine."""
@@ -34,18 +40,21 @@ def post(port, token, path, payload):
     head = (f"POST {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nX-Token: {token}\r\n"
             f"Content-Length: {len(data)}\r\n\r\n")
     with socket.create_connection(("127.0.0.1", port), timeout=600) as s:
-        s.sendall(head.encode("latin-1") + data)
-        with s.makefile("rb") as r:
-            first, size = r.readline().split(None, 2), None
-            if len(first) < 2 or not first[0].startswith(b"HTTP/"):
-                raise ValueError("the answer is not HTTP")
-            for line in iter(r.readline, b""):
-                name, _, value = line.partition(b":")
-                if name.lower() == b"content-length":
-                    size = int(value)
-                if not line.strip():
-                    break
-            body = r.read() if size is None else r.read(size)
+        try:
+            s.sendall(head.encode("latin-1") + data)
+            with s.makefile("rb") as r:
+                first, size = r.readline().split(None, 2), None
+                if len(first) < 2 or not first[0].startswith(b"HTTP/"):
+                    raise ValueError("the answer is not HTTP")
+                for line in iter(r.readline, b""):
+                    name, _, value = line.partition(b":")
+                    if name.lower() == b"content-length":
+                        size = int(value)
+                    if not line.strip():
+                        break
+                body = r.read() if size is None else r.read(size)
+        except socket.timeout as exc:       # only once connected: a connect that times out is not a busy holder
+            raise Busy(str(exc)) from exc
     if size is not None and len(body) < size:
         raise ValueError("the answer was cut short")
     return int(first[1]), body
@@ -59,15 +68,20 @@ def call(index, path, payload):
     try:
         n = json.loads(note.read_text(encoding="utf-8"))
         port, token = int(n["port"]), n["token"]
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:     # OverflowError: a port of Infinity or 1e999
         print(json.dumps({"live": False, "note": f"LIVE.json is there but not usable: {type(exc).__name__}: {exc}"}))
         sys.exit(3)
     try:
         status, body = post(port, token, path, payload)
         if 200 <= status < 300:
             return json.loads(body)
+    except Busy as exc:
+        print(json.dumps({"live": True, "busy": True, "note": f"the holder is still working and did not answer in time: {exc}; "
+                          "ask again, do not start a second holder"}))
+        sys.exit(3)
     except (OSError, ValueError, OverflowError) as exc:
-        print(json.dumps({"live": False, "note": f"LIVE.json is there but the holder does not answer: {exc}"}))
+        what = "no usable answer came from the holder" if isinstance(exc, ValueError) else "the holder does not answer"
+        print(json.dumps({"live": False, "note": f"LIVE.json is there but {what}: {exc}"}))
         sys.exit(3)
     print(body.decode("utf-8", "replace"))
     sys.exit(4)
@@ -90,8 +104,11 @@ def main(argv):
         return 2
     verb, rest = args[0], args[1:]
     opt, flags = {}, FLAGS.get(verb, ())
-    if flags and len(rest) % 2 and all(x in flags for x in rest[1::2]):     # TEXT, then flag and value pairs: TEXT is never a
-        opt, rest = dict(zip(rest[1::2], rest[2::2])), rest[:1]             # flag here, even when it reads like one
+    for k in range(0, len(rest) if flags and len(rest) % 2 else 0, 2):      # TEXT at k, only flag and value pairs around it:
+        if all(x in flags for x in rest[:k:2] + rest[k + 1::2]):            # TEXT is never a flag here, even when it reads like
+            pairs = rest[:k] + rest[k + 1:]                                 # one. The first place that fits is taken
+            opt, rest = dict(zip(pairs[::2], pairs[1::2])), [rest[k]]
+            break
     while len(rest) > 1 and any(flag in rest for flag in flags):
         for flag in flags:
             if flag in rest:

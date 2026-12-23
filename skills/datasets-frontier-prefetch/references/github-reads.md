@@ -66,7 +66,7 @@ python -I -B scripts/prefetch.py --jq '.[] | select(.key == \"mit\") | .name' li
 
 - When a rate limit is spent, the helper reads the free `rate_limit` endpoint and shares the answer across the batch. It waits for the reset only if that fits inside `--deadline`. Otherwise it stops at once, and each `error` names the reset time in UTC.
 - `Not requested.` in an `error` means the helper made no call for that row, because the limit was already known to be spent or paused.
-- A secondary rate limit has no reset time that `gh` can show. The helper waits 60 seconds once if that fits, or stops at once.
+- A secondary rate limit has no reset time that `gh` can show. If the reply states no Retry-After, the helper waits 60 seconds once if that fits, or stops at once.
 - When a rate-limited reply states a Retry-After, the helper follows it, up to 60 seconds of waiting per endpoint. If that wait would reach `--deadline`, the row fails at once with `gh`'s own error.
 - If a primary limit's reset time cannot be found, the helper retries up to three times, after 2, 4 and 8 seconds, while the wait fits inside `--deadline`. It does not retry other errors, such as HTTP 502.
 - `--max-bytes` defaults to 1,000,000 per endpoint, and 0 removes the cap. It checks output after filtering and joins all pages, so it does not limit download traffic.
@@ -88,12 +88,12 @@ Check `$LASTEXITCODE` in PowerShell or `$?` in bash straight after the command.
 - An oversized response fails with its size in `bytes`. Narrow the filter first. Without `--paginate`, a smaller `per_page` also helps. With `--paginate`, the cap counts all pages together, so raise `--max-bytes` instead.
 - HTML or invalid JSON fails the row. Check for a proxy or a non-JSON endpoint. Text from a `--jq` filter may start like HTML and is kept.
 - A `note` marks empty output, and a `warning` marks replaced bytes. Check both, even when `ok` is true.
-- Match returned IDs to your request before relying on them.
+- When you read one pull request, issue or commit, check that its own number or SHA, if the row shows it, matches your endpoint. If you asked by branch or tag name, expect a SHA that is not in your endpoint.
 - If a read still fails, report the endpoint and error. Do not substitute local data.
 
 ## Before calling anything missing
 
 - Say where you looked.
 - Open every relevant folder and read every page of a listing to the end (`--paginate`). The item may be in the part not yet read.
-- When the task names one repository, look there, report "not in that repository" and leave a wider search to the user. When it names none, widen the search to the owner's other repositories (`gh api search/code` with a `user:OWNER` qualifier), because what one checkout lacks can be live in another.
+- When the task names one repository, look there, report "not in that repository" and leave a wider search to the user. When it names none, widen the search to the owner's other repositories (`search/code?q=TERM+user%3AOWNER` through the helper), because what one checkout lacks can be live in another.
 - Read across all branches, not only main, because unmerged work often sits on draft branches.

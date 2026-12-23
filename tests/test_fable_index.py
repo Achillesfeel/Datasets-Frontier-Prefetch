@@ -122,7 +122,7 @@ def test_f155_reader_failure_ends_build(tmp_path, monkeypatch):
         def target():
             try:
                 index.build(args)
-            except Exception as exc:
+            except (Exception, SystemExit) as exc:
                 errors.append(exc)
 
         t = threading.Thread(target=target, daemon=True)
@@ -133,7 +133,8 @@ def test_f155_reader_failure_ends_build(tmp_path, monkeypatch):
         return errors, saver
 
     boom = RuntimeError("bad chunk")
-    assert run(2, 60, unittest.mock.Mock(side_effect=boom))[0] == [boom]
+    errors, _ = run(2, 60, unittest.mock.Mock(side_effect=boom))      # one bad file: the rest is indexed, then exit 1 names it
+    assert len(errors) == 1 and isinstance(errors[0], SystemExit) and "bad chunk" in str(errors[0])
     errors, _ = run(0, 60, lambda text: [])
     assert [type(e) for e in errors] == [ValueError]
     lines.clear()

@@ -34,8 +34,12 @@ class Gpu:
         so = ort.SessionOptions()
         so.enable_mem_pattern = False
         so.log_severity_level = 3
+        kind, _, n = self.device.partition(":")
+        if device not in ("auto", "cpu", "cuda") and (kind not in ("cuda", "dml") or not n):
+            raise ValueError(f"unknown device {device!r}: use auto, cpu, cuda, cuda:N or dml:N")
         prov = (["CPUExecutionProvider"] if self.device == "cpu" else ["CUDAExecutionProvider", "CPUExecutionProvider"] if self.device == "cuda"
-                else [("DmlExecutionProvider", {"device_id": int(self.device.split(":")[1])}), "CPUExecutionProvider"])
+                else [("CUDAExecutionProvider" if kind == "cuda" else "DmlExecutionProvider", {"device_id": int(n.split(":")[0])}),
+                      "CPUExecutionProvider"])
         self.sess = ort.InferenceSession(str(onnx), so, providers=prov)
         self.fixed = self.sess.get_providers()[0] != "CPUExecutionProvider"
         self.inputs = [i.name for i in self.sess.get_inputs()]

@@ -289,13 +289,13 @@ class ServerTests(unittest.TestCase):
         modes, real = [], os.open
 
         def spy(path, flags, mode=0o777, **kw):
-            if str(path).endswith("LIVE.json.tmp"):
+            if Path(path).name.startswith("LIVE.json.") and str(path).endswith(".tmp"):
                 modes.append(mode)
             return real(path, flags, mode, **kw)
         (Path(self.tmp.name) / "LIVE.json.tmp").write_text("left by a killed holder", encoding="utf-8")
         with mock.patch("os.open", spy):
             self.start()
-        self.assertEqual(modes, [0o600])
+        self.assertEqual(set(modes), {0o600})
         if os.name != "nt":
             self.assertEqual(self.live.stat().st_mode & 0o777, 0o600)
 

@@ -4,8 +4,8 @@ Use this page to check a packet's rules, limits or omissions.
 
 - Use `packet.py` for excerpts of the code and tests that a brief names.
 - Use `folder_packet.py` for a capped overview of a folder.
-- Read [job packets](job-packets.md) when every listed file must arrive complete. Its copied files are not a sandbox.
-- Read [meaning packets](meaning-packets.md) for that separate format.
+- Read [job packets](job-packets.md) when every listed file must arrive complete. The copied files give no protection. Get authority before you run code from them.
+- Read [meaning packets](meaning-packets.md) before you run `meaning_packet.py`. The rest of this page covers only `packet.py` and `folder_packet.py`.
 
 ## Cost and authority
 
