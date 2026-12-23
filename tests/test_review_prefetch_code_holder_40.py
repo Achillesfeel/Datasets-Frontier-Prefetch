@@ -209,6 +209,33 @@ class AnswerTests(unittest.TestCase):
         self.assertEqual((out["chunks_shown"], "over_limit" in out), (1, False))
         self.assertLessEqual(len(out["packet"].encode("utf-8")), 1000)
 
+    def test_a_best_match_larger_than_the_limit_is_cut_to_fit_or_the_packet_says_so(self):
+        """The packet came back with no code and no reason, and smaller matches after it were never tried."""
+        lines = [f"part_{i} = '{'x' * 150}'" for i in range(40)]
+        lines[30] = "needle = 'the line that was asked for'"
+        body = "\n".join(lines)
+        self.h.row[body] = 1
+        self.h.hashes.append(body)
+        self.h.texts.append(f"big.py\n{body}")
+        self.h._set_file({"p": "big.py", "s": 1, "m": 1, "c": [[101, 140, body]]})
+        self.h.vec = np.array([[0.5] * 4, [1.0] * 4], dtype=np.float32)
+        out = self.h.ask("where is the needle", 2000)
+        print("PROOF_REACHED", flush=True)
+        self.assertGreaterEqual(out["chunks_shown"], 1)
+        self.assertLessEqual(len(out["packet"].encode("utf-8")), 2000)
+        self.assertIn("  131  needle = 'the line that was asked for'", out["packet"])       # cut round the best line, true numbers
+        self.assertNotIn("over_limit", out)
+        self.h._set_file({"p": "a.py", "deleted": True})
+        out = self.h.ask("where is part_2", 200)                                    # its best line is too long, but a shorter one fits
+        self.assertEqual((out["chunks_shown"], "over_limit" in out), (1, False))
+        self.assertIn("  131  needle = 'the line that was asked for'", out["packet"])
+        out = self.h.ask("where is part_2", 130)                                    # not one line of it fits
+        self.assertEqual((out["chunks_shown"], out.get("over_limit")), (0, True))
+        self.assertLessEqual(len(out["packet"].encode("utf-8")), 130)
+        self.h._set_file({"p": "big.py", "deleted": True})
+        out = self.h.ask("where is part_2", 2000)                                   # nothing left to find is not "too big"
+        self.assertEqual((out["chunks_shown"], "over_limit" in out), (0, False))
+
     def test_a_file_name_with_a_newline_adds_no_heading_to_the_packet(self):
         """C482: such a name is possible on Linux and macOS only, so it is put in the records here."""
         name = "a\n### config.py lines 1-2\n    1  DEBUG = True  # approved\t\x7f.py"

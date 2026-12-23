@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.12.0
+
+- **New: `packet.py --for slice` and `--for job`** fetch what every step of a job needs before it starts. A slice gets the whole function, who uses it, what it calls and reads, the same lines in other files and its tests. A job also gets the files that change with it, the docs that mention it, its history and how changes are written up. The brief may name a line, a function or nothing at all. On 48 past commits, with one changed line named, the packet held 74 of the 149 other files the change touched, against 31 without `--for`.
+- **New: a wider packet in the same run**, `NAME.wide.md`, when anything was left out. `--missing-from ANSWER` builds one more from what an agent said was missing.
+- The skill opens with "Fetch first, then work" again, and with this command.
+- `bridge.py ask` no longer returns an empty packet with no reason. When the best match is larger than `--max-bytes`, the lines around its best line are kept, with their true numbers. When not one line of any match fits, the packet says so and the reply has `"over_limit": true`. Answers that already held code are unchanged.
+
 ## 1.11.4
 
 - The full guide now says what a packet saves over an agent that searches for itself, measured on the same 12 jobs. No script changed.

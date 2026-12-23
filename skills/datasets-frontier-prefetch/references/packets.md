@@ -44,6 +44,31 @@ python -I -B scripts/folder_packet.py --out-dir "WORK/packets" scripts
 
 Try one real brief or small folder before you broaden the run.
 
+## Everything a job needs
+
+`packet.py --for slice` and `--for job` read the brief, then fetch what surrounds the code it names.
+
+| Section | slice | job | How it is found |
+|---|:-:|:-:|---|
+| The code the brief names | yes | yes | The whole function around a named line. One longer than 150 lines is shown around the line |
+| Who uses it | yes | yes | Files that use the function's name. A name defined in several files counts only where the named file is mentioned too |
+| What it calls and reads | yes | yes | The project's own functions, up to 25 lines each, and the settings it reads |
+| The same code elsewhere | yes | yes | Files that hold the same lines, word for word. A copied fault needs fixing in each copy |
+| Tests that already touch it | yes | yes | Tests that use the function's name first, each with the line that starts the test |
+| Files that usually change with it | | yes | Counted from Git's last 200 commits on the file |
+| Docs that mention it | | yes | By the function's name, then by the file's name |
+| Recent history of it | | yes | 14 days, then 60, 365 and all, until a change to the function itself is found |
+| How changes are written up here | | yes | The nearest changelog's top, the pull request template and the last commit message |
+
+- **The brief can be vague.** It may name a `path:line`, a function such as `` `Shelf.add` ``, or nothing. With nothing named, the code is searched for, by meaning on the graphics card when a local model is installed, and the packet says so. Check that it is the code you mean. `--keywords-only` skips the model. It finds less, in about 2 seconds against 24 (the median over the 48 commits below).
+- **Two sizes from one run.** `--max-bytes` (default 24,000) limits the packet and `--wide-bytes` (default 72,000) the wider one, `NAME.wide.md`. The wider one is written only when something was left out. The named code comes first, then each section gives its best item in turn. **Not included** lists what had no room.
+- **One second pass.** `--missing-from ANSWER` takes a `needs_context` answer from `run_oneshot.py --contract` and adds what it asked for. The limit is then 72,000 bytes. What does not exist goes under **Not found**, so nobody asks a third time.
+- **Many slices at once.** Put `"for": "slice"` on each line of a `--list-file`. The project is read once for all of them.
+- **Everything is matched by name.** A call made through a variable, a name built at run time or a config file is not found. The packet shows where to look. It does not prove who calls what.
+- Git is only read. Nothing the repository configures is run, and nothing is fetched. A shallow clone has only the history it holds.
+
+Measured on 48 past commits in 4 repositories, not looked at while this was built. One changed line was named and the packet was built from the commit before. Of the 149 other files each change went on to touch, the packet without `--for` held 31, `--for slice` 44 and `--for job` 74, or 80 with the wider one. The changed line itself was in all 48. With only the commit's one-line title as the brief, `--for job` held 102 of 197 files by meaning on the graphics card and 83 by keywords alone, and showed the first changed line in 11 and 9 of 48. So name the place when you can. About half of what a job touches is still not there: treat the packet as a head start, not as the whole truth.
+
 ## Code packets
 
 ### Paths and guards
