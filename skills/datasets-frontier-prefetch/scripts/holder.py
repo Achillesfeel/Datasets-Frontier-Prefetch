@@ -23,6 +23,7 @@ import os
 import secrets
 import signal
 import socket
+import re
 import sys
 import threading
 import time
@@ -540,7 +541,52 @@ class Held:
                 break
             text += block
             shown += 1
-        return {"packet": text, "seconds": round(time.perf_counter() - t, 3), "chunks_shown": shown, "searched": len(self.hashes)}
+        over = False
+        if not shown:                                      # nothing whole fitted: show the part of a match that does
+            want = set(re.findall(r"\w+", report.lower()))
+            enc = lambda s: len(s.encode("utf-8"))
+            matched = False
+            for j in order:
+                i = int(top[j])
+                places = self.where.get(self.hashes[i]) or []
+                if not places:
+                    continue
+                matched = True
+                rel, a, b = places[0]
+                rel = rel.encode("utf-8", "backslashreplace").decode("utf-8")
+                rel = "".join(c if " " <= c != "\x7f" else f"\\x{ord(c):02x}" for c in rel)
+                more = f"   (identical in {len(places) - 1} other places)" if len(places) > 1 else ""
+                body = body_of(self.texts[i]).split("\n")
+                rows = [f"{a + k:5}  {mp.code_packet.clip(s)}" for k, s in enumerate(body)]
+                make = lambda lo, hi: f"\n### {rel} lines {a + lo}-{a + hi}{more}\n" + "\n".join(rows[lo:hi + 1]) + "\n"
+                room = limit - enc(text)
+                fit = [k for k in range(len(rows)) if enc(make(k, k)) <= room]
+                if not fit:
+                    continue
+                hit = lambda k: len(want & set(re.findall(r"\w+", body[k].lower())))
+                lo = hi = max(fit, key=lambda k: (hit(k), -k))
+                while True:
+                    moved = False
+                    if hi + 1 < len(rows) and enc(make(lo, hi + 1)) <= room:
+                        hi += 1
+                        moved = True
+                    if lo > 0 and enc(make(lo - 1, hi)) <= room:
+                        lo -= 1
+                        moved = True
+                    if not moved:
+                        break
+                text += make(lo, hi)
+                shown = 1
+                break
+            if not shown and matched:
+                over = True
+                note = "\nA larger limit is needed to show any of the matching code.\n"
+                if enc(text) + enc(note) <= limit:
+                    text += note
+        out = {"packet": text, "seconds": round(time.perf_counter() - t, 3), "chunks_shown": shown, "searched": len(self.hashes)}
+        if over:
+            out["over_limit"] = True
+        return out
 
     def _table(self, rows, places, code_first):
         """(rows, file-order number of each row, row number of each file-order number, chunk maker, KeywordTable), or

@@ -1,19 +1,37 @@
 ---
 name: datasets-frontier-prefetch
-description: "Gather the files, code or GitHub data a job needs before work starts. Use to find the code behind a bug, pack known files, understand a folder, count a big tree, recheck a finding or prepare evidence for a checked patch. Also use for repeat searches of one tree, commit subjects in a local clone, or three or more GitHub reads. Skip it for one or two known reads, writing or step-by-step debugging. It prepares evidence and never starts agents."
+description: "Fetch everything a job will need before work starts, in one command: the code, who uses it, its tests, docs and recent history. Use before a fix, a review or a brief for an agent, to find the code behind a bug, pack known files, understand a folder, count a big tree, recheck a finding or prepare evidence for a checked patch. Also use for repeat searches of one tree, commit subjects in a local clone, or three or more GitHub reads. Skip it for one or two known reads, writing or step-by-step debugging. It prepares evidence and never starts agents."
 ---
 
 # Prefetch
 
-Gather evidence first. A mention of this skill approves no launch, spending, sharing or edits.
+Fetch first, then work. A mention of this skill approves no launch, spending, sharing or edits.
 
 Why: a tool-using chat pays for its whole context again on every turn, so a job costs its turns times its context. Reading done by a script first costs no turns.
+
+## Fetch for every step at once
+
+Before the first edit, think through the steps you can already see coming: fix it, test it, try to break it, check the history, correct the docs, write it up. Fetch for all of them now, so the work never stops to go looking.
+
+```sh
+python -I -B "scripts/packet.py" --root project --brief "WORK/brief.md" --out "WORK/PREFETCH.md" --for job
+```
+
+- Run it from this skill folder. `project` is the full path of the project and `WORK` a private folder outside it.
+- The brief is a line or two in plain words. Name a `path:line` or a function if you know one: it makes the biggest difference. If you know neither, say what goes wrong, in the code's own words where you can, and the code is searched for.
+- `--for job` fetches the whole function, who uses it, what it calls and reads, the same lines in other files, its tests, the files that change with it, the docs that mention it, its history and how changes are written up here.
+- `--for slice` is for a small, targeted change that needs only a builder and a reviewer. It leaves out docs, history and write-up.
+- It looks two weeks back and widens only until it finds a change to that code. Its row says how far it looked.
+- Read `PREFETCH.md`, then start. `PREFETCH.wide.md` is there when anything had to be left out. Open a file only for what both lack.
+- When an agent answers `needs_context`, run it once more with `--missing-from ANSWER.md`. What the agent asked for is added.
+
+You judge the size of the job. If a slice turns out to touch more, fetch again with `--for job`. It takes about a second. [What it finds and misses](references/packets.md#everything-a-job-needs)
 
 ## Choose
 
 - Read one or two known places directly.
 - Pack whole known files with [`job_packet.py`](references/job-packets.md).
-- Pack places named in a brief with [`packet.py`](references/packets.md).
+- Pack only the places a brief names with [`packet.py`](references/packets.md), without `--for`.
 - Find unnamed code with `meaning_packet.py --code-first`.
 - Group code questions with `questions.py pack`, then run `questions.py check` on the answers. See [grouped questions](references/meaning-packets.md#grouped-questions).
 - Survey a folder with [`folder_packet.py`](references/full-guide.md#folder-packet).

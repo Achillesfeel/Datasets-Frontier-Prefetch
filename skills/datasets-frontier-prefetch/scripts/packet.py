@@ -1,4 +1,9 @@
-"""Build a context packet (PREFETCH.md) for an agent: the code and tests its brief names, with line numbers."""
+"""Build a context packet (PREFETCH.md) for an agent: the code and tests its brief names, with line numbers.
+
+--for slice adds what a small, targeted change needs: the whole function, who uses it, what it calls and its tests.
+--for job adds what the later steps of a whole job need too: the docs that mention it, its recent history and how
+changes are written up here. Both write a narrow packet and, when anything was left out, a wider one beside it.
+"""
 import argparse
 from datetime import datetime, timezone
 import errno
@@ -23,6 +28,8 @@ SHELL_LINE = ("Shell: write paths with forward slashes (`python C:/work/x.py`); 
               "backslashes, so write such text to a file and run it.\n")
 NOTE_BYTES = 60_000             # over this, the scripts' output recommends a bare-agents run
 SEVERAL_AGENTS_BYTES = 300_000  # over this, more than one agent's packet: plan several agents
+MAX_BYTES, WIDE_BYTES = 24_000, 72_000
+KINDS = ("slice", "job")
 
 
 def has_quote(quote, text):
@@ -258,7 +265,7 @@ def file_stamp(st):
 class Batch:
     """One listing for consecutive briefs in a stable root. Never reused across commands."""
     def __init__(self):
-        self.root = None
+        self.root = self.project = None  # project: what around.py has read of the root, for --for
         self.tests = {}
         self.invalid = set()  # test files whose last reading had bytes that are not valid UTF-8
         self.places = {}  # listed path -> (stamp, what locate gave)
@@ -275,6 +282,15 @@ class Batch:
             self.matched.clear()
             self.room = 16_000_000
         return self.tree
+
+    def project_for(self, root, globs, loaded):
+        """The surroundings already read for this root, unless a file a brief names has changed since."""
+        import around
+        key = root, tuple(globs)
+        old = self.project if self.project and self.project_key == key and self.project.tree is self.tree else None
+        if not old or any(old.kept.get(rel, body) != body for rel, (body, _, _) in loaded.items()):
+            self.project, self.project_key = around.Project(root, self.tree, globs, loaded), key
+        return self.project
 
     def refresh(self):
         """List the same root again, for this brief's tests and for later briefs."""
@@ -471,6 +487,171 @@ def build(root, brief, commands, span, globs, max_bytes, clock, batch=None):
             rows, warning, (named_bytes, len(found.wanted)))
 
 
+def left_out(items):
+    """What a packet had no room for, one line for each section: {section: 'place, place and N more'}."""
+    by_section = {}
+    for item in items:
+        by_section.setdefault(item.section, []).append(item.place)
+    return {s[:1].lower() + s[1:]: ", ".join(f"`{p}`" for p in places[:6]) + (f" and {len(places) - 6} more" if len(places) > 6 else "")
+            for s, places in by_section.items()}
+
+
+def nbytes(text):
+    return len(text.encode("utf-8", errors="replace"))
+
+
+class Job:
+    """A brief's code and all that surrounds it, gathered once and then fitted to each size asked for."""
+
+    def __init__(self, item, clock, batch):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I leaves the script's own folder out
+        import around
+        self.brief, self.span, self.commands = Path(item["brief"]), item["span"], item["commands"]
+        if not self.brief.is_file():
+            raise ValueError(f"brief not found: {self.brief}")
+        root = Path(item["root"])
+        if not root.is_dir():
+            raise ValueError(f"root folder not found: {root}")
+        text, self.bad = decode(self.brief.read_bytes())
+        if not text.strip():
+            raise ValueError(f"the brief is empty: {self.brief}")
+        self.root = root = root.resolve()
+        wants = [around.as_name(w) for path in item.get("missing_from") or [] for w in around.asked_for(path)]
+        tree = batch.tree_for(root) if batch else walk(root)
+        named, self.notes = mentions(text) + mentions("\n".join(wants)), []
+        found = self.found = gather(root, tree, named, batch=batch)
+        project = batch.project_for(root, item["tests"], found.loaded) if batch else around.Project(root, tree, item["tests"], found.loaded)
+        for source in ("\n".join(wants), text):
+            places, unknown = around.by_symbol(project, source)
+            self.add(tree, places)
+            if source is text and places and not mentions(text):
+                self.notes.append("The brief names no file. This code was found by the name in the brief: check it is the code meant.")
+            elif source is not text:
+                found.missing.update({w: "asked for by a reader; nothing under the root defines that name" for w in unknown})
+        if not found.wanted and not found.missing and not found.skipped:
+            import meaning_packet
+            places, how = meaning_packet.best_places(root, text, skip_files=[self.brief], keywords_only=item.get("keywords_only", False))
+            self.add(tree, [(rel, rel, line) for rel, line in places])
+            self.notes.append(f"The brief names no file, so a search chose this code ({how}). Check it is the code meant before relying on it.")
+        if not found.wanted:
+            why = "; ".join(f"`{w}`: {r}" for w, r in {**found.missing, **found.skipped}.items())
+            raise ValueError(f"nothing the brief names could be read under the root ({why or 'no word of it is in the code'})")
+        project.docs = [rel for rel in project.docs if not (root / rel).samefile(self.brief)]
+        target = around.Target(project, found.wanted, "\n".join([text, *wants]))
+        self.whole = target.ranges
+        self.sections = [around.who_uses(target), around.what_it_calls(target), around.same_code(target), around.its_tests(target)]
+        self.days, self.past = None, ""
+        if item["for"] == "job":
+            history, self.days, self.past = around.its_history(target)
+            self.sections += [around.change_together(target), around.its_docs(target), history, around.how_written(target)]
+        if project.cut:
+            self.notes.append("The project is larger than this script reads, so users, tests and docs in the unread part are not shown.")
+        self.kind = item["for"]
+        self.when = clock().astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    def add(self, tree, places):
+        """Take places found by name as if the brief had named them."""
+        for _, rel, line in places:
+            more = gather(self.root, tree, [(f"{rel}:{line}", rel, line)])
+            for path, asked in more.wanted.items():
+                self.found.loaded.setdefault(path, more.loaded[path])
+                self.found.wanted.setdefault(path, []).extend(n for n in asked if n not in self.found.wanted.get(path, []))
+
+    def head(self, excerpts, notes):
+        """The packet up to its surroundings: what it is, how to run, the code named."""
+        purpose = ("a small, targeted change: the code, who uses it, what it calls and its tests" if self.kind == "slice" else
+                   "a whole job: the code, who uses it, what it calls, its tests, the docs that mention it, its history and how changes are written up")
+        text = (f"{MARKER}\nA script fetched this for `{self.brief.name}`, before the work started. It covers {purpose}.\n"
+                f"Copied at {self.when}; the files themselves are the truth. Found by name, so it shows where to look and does not prove who calls what.\n"
+                "If something you need is not here, say which name or `path:line`. Do not guess it.\n"
+                + (SHELL_LINE if on_windows() else "") + "".join(f"{n}\n" for n in notes))
+        if self.commands:
+            text += "\n## How to run\n" + block("\n".join(self.commands))
+        return text + "\n## The code the brief names\n" + "\n".join(excerpt_block(h, hits) for _, _, shown in excerpts for h, hits in shown)
+
+    def tail(self, dropped, left, limit):
+        """What was not found and what had no room, so that nothing is missing in silence."""
+        out = ""
+        if self.found.missing:
+            out += "\n## Not found\n" + "".join(f"- `{w}`: {r}\n" for w, r in self.found.missing.items())
+        lines = [f"- `{w}`: {r}\n" for w, r in self.found.skipped.items()]
+        lines += [f"- {d}: dropped for size (limit {limit})\n" for d in dropped] + [f"- {s}: {places}\n" for s, places in left_out(left).items()]
+        return out + ("\n## Not included\n" + "".join(lines) if lines else "")
+
+    def fit(self, limit):
+        """(text, the items in it, the items left out, dropped excerpts) for one size. The named code comes first. Then
+        each section gives its best item in turn, so a small packet still holds something for every step."""
+        narrower, dropped, notes = [s for s in NARROWER_SPANS if s < self.span], [], self.notes
+        excerpts = excerpts_for(self.found, self.span, whole=self.whole)
+        reserve = min(1500, limit // 8)
+        while nbytes(self.head(excerpts, notes) + self.tail(dropped, [], limit)) > limit - reserve:
+            if narrower:
+                excerpts = excerpts_for(self.found, self.span, narrower.pop(0), self.whole)
+            elif len(excerpts) > 1:
+                dropped.append(excerpts.pop()[1])
+            else:
+                raise ValueError(f"--max-bytes {limit} is too small for the code the brief names")
+        head = self.head(excerpts, notes)
+        room = limit - reserve - nbytes(head) - nbytes(self.tail(dropped, [], limit))
+        kept, left, opened = [[] for _ in self.sections], [], set()
+        for turn in range(max(map(len, self.sections), default=0)):
+            for n, items in enumerate(self.sections):
+                if turn < len(items):
+                    item = items[turn]
+                    cost = nbytes(item.text) + 1 + (0 if n in opened else len(item.section) + 60)
+                    if cost <= room:
+                        room -= cost
+                        opened.add(n)
+                        kept[n].append(item)
+                    else:
+                        left.append(item)
+        text = head
+        for items in kept:
+            if items:
+                text += f"\n## {items[0].section}\n" + (f"{self.past}\n" if items[0].section.startswith("Recent history") else "") + "\n".join(i.text for i in items)
+        if self.past and not any(i.section.startswith("Recent history") for items in kept for i in items):
+            text += f"\n## Recent history of it\n{self.past}\n"
+        text += self.tail(dropped, left, limit)
+        if nbytes(text) > limit:                               # a long history note or many names: say less, never go over
+            text = text.encode("utf-8", errors="replace")[:limit - 4].decode("utf-8", errors="ignore") + "\n"
+        return text, [i for items in kept for i in items], left, dropped
+
+
+def wide_path(out):
+    return out.with_name(out.stem + ".wide" + out.suffix)
+
+
+def check_replaceable(out):
+    # An interrupted write_packet can leave an empty file, and replacing one loses nothing.
+    if out.exists() and not (out.is_file() and (out.stat().st_size == 0 or is_packet(out))):
+        raise ValueError(f"refusing to replace {out}: it is not a packet this script wrote")
+
+
+def write_job(item, out, clock, batch):
+    """Build and write a slice's or a job's packets. Returns what the row says about them."""
+    wide = wide_path(out)
+    check_replaceable(wide)
+    job = Job(item, clock, batch)
+    text, kept, left, dropped = job.fit(item["max_bytes"])
+
+    def shown(section):
+        return list(dict.fromkeys(i.rel for i in kept if i.section.startswith(section)))
+    row = {"for": item["for"], "files": list(job.found.wanted), "uses": shown("Who uses"), "calls": [i.place for i in kept if i.section.startswith("What it calls")],
+           "tests": shown("Tests"), "dropped": dropped, "left_out": len(left), "wide": ""}
+    if item["for"] == "job":
+        row |= {"docs": shown("Docs"), "looked_back_days": job.days if job.days or not kept or not shown("Recent") else "all"}
+    data = text.encode("utf-8", errors="replace")
+    write_packet(out, data)
+    if (left or dropped) and item.get("wide_bytes"):
+        write_packet(wide, job.fit(item["wide_bytes"])[0].encode("utf-8", errors="replace"))
+        row["wide"] = str(wide)
+    else:
+        wide.unlink(missing_ok=True)                           # checked above: only an earlier packet can be there
+    if job.bad:
+        row["warning"] = "Bytes that are not valid UTF-8 were replaced in: the brief"
+    return row | {"ok": True, "bytes": len(data)}
+
+
 def inline(rel):
     """A listed path for inline code in a heading or a note. A test file's name is not the brief's: a backtick or
     a line break in one would close the code and read as the packet's own text, so each becomes '?'."""
@@ -569,11 +750,12 @@ def by_name_note(found, rel, lo=None, hi=None):
     return " (found by name; the brief says " + ", ".join(f"`{w}`" for w in labels) + ")"
 
 
-def excerpts_for(found, span, narrow=None):
+def excerpts_for(found, span, narrow=None, whole=None):
     """[(rel path, label, [(heading, [(line number, text)])])], most important first.
 
     Each excerpt is one range as asked (within span of the named lines) and is dropped whole under its label.
     With narrow, it shows only the lines within narrow of each named line in that range.
+    whole, {rel path: ranges}, gives ranges to show in full in place of the lines around a named line inside them.
     """
     excerpts = []
     for rel, asked in found.wanted.items():
@@ -586,9 +768,11 @@ def excerpts_for(found, span, narrow=None):
         def heading(a, b):
             return f"`{inline(rel)}` lines {a}-{b} of {len(body)}" + by_name_note(found, rel, a, b)
 
-        for lo, hi in ranges_for(asked, len(body), span):
-            inside = (n for n in asked if lo <= (n or 1) <= hi)
-            parts = [(lo, hi)] if narrow is None else ranges_for(inside, len(body), narrow)
+        full = (whole or {}).get(rel, [])
+        loose = [n for n in asked if not (full and n is None) and not any(a <= (n or 1) <= b for a, b in full)]
+        for lo, hi in merge(full + ranges_for(loose, len(body), span)):
+            inside = [n for n in asked if n is not None and lo <= n <= hi] if full else [n for n in asked if lo <= (n or 1) <= hi]
+            parts = [(lo, hi)] if narrow is None or not inside else ranges_for(inside, len(body), narrow)
             excerpts.append((rel, heading(lo, hi),
                              [(heading(a, b),
                                [(i, body[i - 1]) for i in range(a, b + 1)]) for a, b in parts]))
@@ -732,9 +916,12 @@ def make_packet(index, item, clock, batch=None, written=None):
         # where normcase does nothing. Such a file exists only once the first packet is written, so look now.
         if written and out.exists() and file_id(out) in written:
             raise ValueError(f"{written[file_id(out)]} and {brief} would both write {out}: give each its own out")
-        # An interrupted write_packet can leave an empty file, and replacing one loses nothing.
-        if out.exists() and not (out.is_file() and (out.stat().st_size == 0 or is_packet(out))):
-            raise ValueError(f"refusing to replace {out}: it is not a packet this script wrote")
+        check_replaceable(out)
+        if item.get("for"):
+            row.update(write_job(item, out, clock, batch))
+            if written is not None and file_id(out):
+                written[file_id(out)] = str(brief)
+            return row
         text, files, tests, dropped, warning, named = build(Path(item["root"]), brief, item["commands"], item["span"],
                                                      item["tests"], item["max_bytes"], clock, batch)
         data = text.encode("utf-8", errors="replace")
@@ -753,7 +940,8 @@ def make_packet(index, item, clock, batch=None, written=None):
     return row
 
 
-ITEM_TYPES = {"root": str, "brief": str, "out": str, "commands": list, "span": int, "max_bytes": int, "tests": list}
+ITEM_TYPES = {"root": str, "brief": str, "out": str, "commands": list, "span": int, "max_bytes": int, "tests": list,
+              "for": str, "wide_bytes": int, "missing_from": list, "keywords_only": bool}
 
 
 def read_list_file(path):
@@ -780,14 +968,14 @@ def list_items(text, defaults):
             kind = ITEM_TYPES.get(key)
             if kind is None:
                 raise ValueError(f"list file line {number}: unknown key {key!r}; use " + ", ".join(ITEM_TYPES) + ".")
-            if (not isinstance(value, kind) or isinstance(value, bool)
+            if (not isinstance(value, kind) or (isinstance(value, bool) and kind is not bool)
                     or (kind is list and not all(isinstance(v, str) for v in value))):
                 raise ValueError(f"list file line {number}: {key} must be "
-                                 + {str: "a string", int: "a whole number", list: "a list of strings"}[kind] + ".")
+                                 + {str: "a string", int: "a whole number", list: "a list of strings", bool: "true or false"}[kind] + ".")
         for key in ("root", "brief"):
             if not item.get(key):
                 raise ValueError(f"list file line {number} needs {key!r}.")
-        for key in ("span", "max_bytes"):
+        for key in ("span", "max_bytes", "wide_bytes"):
             if key in item and item[key] < 1:
                 raise ValueError(f"list file line {number}: {key} must be 1 or greater.")
         items.append({**defaults, **item})
@@ -795,6 +983,18 @@ def list_items(text, defaults):
 
 
 def check_item(item):
+    """Fill in the sizes and refuse values that make no sense together."""
+    if item.get("for") and item["for"] not in KINDS:
+        raise ValueError("for must be " + " or ".join(KINDS) + ".")
+    if not item.get("for") and (item.get("wide_bytes") or item.get("missing_from")):
+        raise ValueError("--wide-bytes and --missing-from need --for slice or --for job.")
+    # A reader has already found one packet too small, so the next one starts wide.
+    item = {**item, "max_bytes": item["max_bytes"] if item["max_bytes"] is not None else WIDE_BYTES if item.get("missing_from") else MAX_BYTES}
+    if item.get("for"):
+        wide = item.get("wide_bytes")
+        item["wide_bytes"] = wide if wide else WIDE_BYTES if item["max_bytes"] < WIDE_BYTES else 0
+        if wide and wide <= item["max_bytes"]:
+            raise ValueError("--wide-bytes must be more than --max-bytes.")
     if item["span"] < 1:
         raise ValueError("span must be 1 or greater.")
     if item["max_bytes"] < 1:
@@ -810,19 +1010,34 @@ def main(argv=None, clock=None):
     parser.add_argument("--command", action="append", default=[], dest="commands", metavar="CMD",
                         help="A command for the packet's 'How to run' section, verbatim. Repeat for more.")
     parser.add_argument("--span", type=int, default=30, help="Lines shown either side of a named line (default 30).")
-    parser.add_argument("--max-bytes", type=int, default=24000, help="The packet's size limit (default 24000).")
+    parser.add_argument("--for", dest="kind", choices=KINDS,
+                        help="slice: also who uses the named code, what it calls and its tests. job: all that, plus the docs that "
+                             "mention it, its recent history and how changes are written up. The brief may then name a function, or "
+                             "nothing at all, and the code is searched for.")
+    parser.add_argument("--max-bytes", type=int,
+                        help=f"The packet's size limit (default {MAX_BYTES}, or {WIDE_BYTES} with --missing-from).")
+    parser.add_argument("--wide-bytes", type=int,
+                        help=f"With --for: the limit of the wider packet, written beside the first as NAME.wide.md when anything was "
+                             f"left out (default {WIDE_BYTES}). Give it to an agent that says something is missing.")
+    parser.add_argument("--missing-from", action="append", metavar="ANSWER",
+                        help="With --for: an answer from run_oneshot.py --contract that says needs_context. What it asked for is added.")
     parser.add_argument("--tests", action="append", metavar="GLOB",
                         help="Where tests live, relative to the root. Repeat for more. Default: "
                              + ", ".join(DEFAULT_TESTS) + ".")
+    parser.add_argument("--keywords-only", action="store_true",
+                        help="With --for, when the brief names nothing: search by keywords alone, without loading the local models. Faster on a "
+                             "large project, and it finds less.")
     parser.add_argument("--list-file", type=Path,
                         help="One JSON object a line: root and brief, and optionally out, commands, span, max_bytes, "
-                             "tests. --command, --span, --max-bytes and --tests fill in what a line leaves out; "
+                             "tests, for, wide_bytes, missing_from, keywords_only. --command, --span, --max-bytes and --tests fill in what a line leaves out, "
+                             "as do --for, --wide-bytes, --missing-from and --keywords-only; "
                              "--root, --brief and --out cannot be combined with --list-file.")
     parser.add_argument("--jsonl", action="store_true",
                         help="Print each row as a JSON line (with 'index') as soon as it finishes.")
     args = parser.parse_intermixed_args(argv)
     defaults = {"out": args.out, "commands": args.commands, "span": args.span, "max_bytes": args.max_bytes,
-                "tests": args.tests or list(DEFAULT_TESTS)}
+                "tests": args.tests or list(DEFAULT_TESTS), "for": args.kind, "wide_bytes": args.wide_bytes,
+                "missing_from": args.missing_from, "keywords_only": args.keywords_only}
     try:
         if args.list_file:
             if args.root or args.brief or args.out:

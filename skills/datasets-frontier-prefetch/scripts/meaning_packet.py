@@ -1047,6 +1047,70 @@ def add_reports(reports, folder):
     return ""
 
 
+def load_models(models, wanted="auto", batch=DEFAULT_BATCH):
+    """(embedders, a note on any that are missing or did not load) for [(folder, pooling)]. An empty list means keywords."""
+    embedders, notes, lacked = [], [], []
+    for given, pool in models:
+        lacking = missing_parts(given)
+        if lacking:                           # this model is left out; any other still runs
+            lacked.append(lacking)
+            continue
+        try:
+            device = fastest(given, pool)[0] if wanted == "auto" else wanted
+        except Exception as exc:              # the runtime is installed but does not load: any other model or keywords still run
+            notes.append(f"a model did not load: {type(exc).__name__}")
+            continue
+        if device.startswith("dml:") and sys.platform != "win32":
+            fallback = "cuda" if "cuda" in devices() else "cpu"
+            notes.append(f"{device} works only on Windows. Using {fallback}.")
+            device = fallback
+        try:
+            e = Embedder(given, device, batch, pool)
+            if e.fell_back:
+                notes.append(f"{device} fell back to cpu")
+                e.device = "cpu"
+            embedders.append(e)
+        except Exception as exc:
+            notes.append(f"a model did not load on {device}: {type(exc).__name__}")
+    if lacked:
+        notes.insert(0, ("keywords only; meaning ranking needs: " if not embedders else "a model was left out; it needs: ")
+                     + ", ".join(dict.fromkeys(x for one in lacked for x in one)))
+    elif notes and not embedders:             # every model had its parts and none loaded
+        notes.insert(0, "keywords only")
+    return embedders, "; ".join(notes)
+
+
+def best_places(root, text, most=3, skip_files=(), keywords_only=False):
+    """([(relative path, line)], how they were found): where the code a plain-language text is about probably is. The
+    same ranking as a meaning packet: keywords, merged with the local models on the fastest device when there are any."""
+    cs = chunks(root, code_first=True, skip_files=skip_files)
+    docs = [as_doc(c) for c in cs]
+    kw = Keywords(docs, tokens=code_words)
+    embedders, note = load_models(default_models()) if docs and not keywords_only else ([], "")
+    vecs, queries = [], []
+    for e in list(embedders):
+        try:
+            pair = e.embed(docs), e.embed([text])[0]
+        except Exception as exc:                  # as in build_all: a model that fails is left out
+            embedders.remove(e)
+            note = f"a model failed on {e.device}: {type(exc).__name__}"
+        else:
+            vecs.append(pair[0])
+            queries.append(pair[1])
+    if not embedders and not any(w in kw.df for w in kw.tokens(text)):
+        return [], "keywords"
+    terms, places = set(code_words(text)), []
+    for i in rank(kw, text, vecs, queries, len(cs)) if embedders else kw.order(text, matched=True):
+        rel, a, _, body = cs[i]
+        lines = body.split("\n")
+        line = a + max(range(len(lines)), key=lambda n: len(terms.intersection(code_words(lines[n]))))
+        if not any(rel == r and abs(line - n) < CHUNK for r, n in places):
+            places.append((rel, line))
+        if len(places) >= most:
+            break
+    return places, f"by meaning and keywords on {embedders[0].device}" if embedders else "by keywords alone" + (f"; {note}" if note else "")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Build meaning packets: the code each plain-language report is about.")
     ap.add_argument("--root", help="The project folder. Nothing outside it is read.")
@@ -1115,35 +1179,7 @@ def main(argv=None):
             Path(a.vector_cache).mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             ap.error(f"--vector-cache cannot be used: {exc}")
-    embedders, notes, lacked = [], [], []
-    for given, pool in ([] if a.keywords_only else models):
-        lacking = missing_parts(given)
-        if lacking:                           # this model is left out; any other still runs
-            lacked.append(lacking)
-            continue
-        try:
-            device = fastest(given, pool)[0] if a.device == "auto" else a.device
-        except Exception as exc:              # the runtime is installed but does not load: any other model or keywords still run
-            notes.append(f"a model did not load: {type(exc).__name__}")
-            continue
-        if device.startswith("dml:") and sys.platform != "win32":
-            fallback = "cuda" if "cuda" in devices() else "cpu"
-            notes.append(f"{device} works only on Windows. Using {fallback}.")
-            device = fallback
-        try:
-            e = Embedder(given, device, batch, pool)
-            if e.fell_back:
-                notes.append(f"{device} fell back to cpu")
-                e.device = "cpu"
-            embedders.append(e)
-        except Exception as exc:
-            notes.append(f"a model did not load on {device}: {type(exc).__name__}")
-    if lacked:
-        notes.insert(0, ("keywords only; meaning ranking needs: " if not embedders else "a model was left out; it needs: ")
-                     + ", ".join(dict.fromkeys(x for one in lacked for x in one)))
-    elif notes and not embedders:             # every model had its parts and none loaded
-        notes.insert(0, "keywords only")
-    note = "; ".join(notes)
+    embedders, note = load_models([] if a.keywords_only else models, a.device, batch)
     rows = build_all(Path(a.root), reports, Path(a.out_dir), a.max_bytes, a.wide_bytes, embedders, note, a.code_first,
                      VectorCache(a.vector_cache) if a.vector_cache is not None else None)
     return finish(rows, a.jsonl)
