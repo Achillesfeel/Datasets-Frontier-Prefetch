@@ -5,11 +5,11 @@
 
 # Datasets Frontier Prefetch
 
-**Ask a dozen questions about a codebase. Read the relevant lines once.**
+**Fetch first, then work. One command gathers what a job needs before it starts.**
 
-Prefetch finds the code behind a question, keeps the original file names and line numbers, and packs the evidence for a person or an agent. When a project changes, check a quote against the file on disk. The local scripts can do this without a paid model call.
+An agent pays for its whole conversation again every time it stops to look something up. Prefetch does the looking first. It finds the code behind a job or a question, keeps the original file names and line numbers, and packs the evidence for a person or an agent. When a project changes, check a quote against the file on disk. The local scripts can do this without a paid model call.
 
-[Install](#install-in-claude-code) · [Try the search](#try-the-search) · [Keep a project in RAM](#keep-a-project-in-ram) · [Reproduce the numbers](benchmarks/README.md) · [Pair with Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents)
+[Install](#install-in-claude-code) · [Try the search](#try-the-search) · [Fetch a whole job](#fetch-a-whole-job) · [Keep a project in RAM](#keep-a-project-in-ram) · [Reproduce the numbers](benchmarks/README.md) · [Pair with Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents)
 
 ## Try the search
 
@@ -27,6 +27,17 @@ python -I -B skills/datasets-frontier-prefetch/scripts/meaning_packet.py --root 
 ```
 
 Expect exit 0 and one row with `"ok": true` and `"method": "keywords"`. Open `demo-packets/question.md`. The question in `benchmarks/question.md` is one plain sentence about rate limits, so look for the numbered code that handles one. For your own project, give its folder as `--root` and write your question in a Markdown file the same way. If the small packet misses the implementation, try `demo-packets/wide/question.md`. Both come from the same search. The run reads local files, makes no model call and leaves nothing running.
+
+## Fetch a whole job
+
+Write what you want in a line or two and name a function or a `path:line` if you know one. This asks for everything around the function that reads one GitHub endpoint and waits out a rate limit:
+
+```sh
+echo "Explain and test read_one() in prefetch.py" > demo-brief.md
+python -I -B skills/datasets-frontier-prefetch/scripts/packet.py --root . --brief demo-brief.md --out demo-job.md --for job
+```
+
+Open `demo-job.md`. It holds the function, who uses it, what it calls, its tests, the docs that mention it, its recent history and how changes are written up here. Use `--for slice` for a small change that needs only the code, its users and its tests. On 48 past changes, with one changed line named, `--for job` held 74 of the 149 other files each change went on to touch, against 31 without it. [What it finds and misses](skills/datasets-frontier-prefetch/references/packets.md#everything-a-job-needs)
 
 ## Benchmark
 
@@ -109,4 +120,4 @@ Already using the earlier marketplace? Switch from the earlier `prefetch` plugin
 
 Run `python -m pytest -q tests` from the repo with pytest installed. The tests use local fixtures. Check the skip summary for platform and model requirements.
 
-**1.12.0** · [Skill](skills/datasets-frontier-prefetch/SKILL.md) · [Changelog](CHANGELOG.md) · [Earlier public source](https://github.com/Achillesfeel/prefetch/tree/aa5040fb8cb668f6bb3499e2491892052063fe65) · [MIT licence](LICENSE)
+**1.12.1** · [Skill](skills/datasets-frontier-prefetch/SKILL.md) · [Changelog](CHANGELOG.md) · [Earlier public source](https://github.com/Achillesfeel/prefetch/tree/aa5040fb8cb668f6bb3499e2491892052063fe65) · [MIT licence](LICENSE)

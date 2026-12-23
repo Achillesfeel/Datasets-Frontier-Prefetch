@@ -1,6 +1,6 @@
 # Meaning packets
 
-Use meaning packets when a plain-language report names no file. The script ranks project code against each report and writes one numbered packet per report.
+Use meaning packets when a plain-language report names no file. The script ranks project code against each report and writes one numbered packet per report. For a single job, [`packet.py --for job`](packets.md#everything-a-job-needs) runs the same search and adds the users, tests, docs and history of what it finds.
 
 - Run every command from the skill folder. In a clone it is `skills/datasets-frontier-prefetch`.
 - Use `python3` instead of `python` on Linux and macOS.

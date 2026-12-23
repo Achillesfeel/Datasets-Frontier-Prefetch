@@ -1,6 +1,6 @@
 # Whole files for one job
 
-Use this when the model that will read the packet needs every line of a known set of files. For excerpts around the lines a brief names, use a [code packet](packets.md#code-packets). Choose one project and list only the files that model may see. Read each file first. If a file holds a password or key, leave it off the list. Prefetch refuses secret files [by name only](packets.md#secrets). It cannot see a key pasted inside an ordinary file. Do not change the project's files from that read until the command finishes.
+Use this when the model that will read the packet needs every line of a known set of files. For excerpts around the lines a brief names, use a [code packet](packets.md#code-packets). For who uses the code, its tests, docs and history, use [`packet.py --for`](packets.md#everything-a-job-needs). A Bare Agents workflow takes both: the whole files here, and that packet as its `context`. Choose one project and list only the files that model may see. Read each file first. If a file holds a password or key, leave it off the list. Prefetch refuses secret files [by name only](packets.md#secrets). It cannot see a key pasted inside an ordinary file. Do not change the project's files from that read until the command finishes.
 
 Save a UTF-8 JSON list as `files.json` and pass its path to `--files`. Inside the list, use paths relative to the project with forward slashes. Spell each path with the same upper and lower case as on disk. Order determines the order in the packet.
 

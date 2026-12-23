@@ -32,7 +32,7 @@ You judge the size of the job. If a slice turns out to touch more, fetch again w
 - Read one or two known places directly.
 - Pack whole known files with [`job_packet.py`](references/job-packets.md).
 - Pack only the places a brief names with [`packet.py`](references/packets.md), without `--for`.
-- Find unnamed code with `meaning_packet.py --code-first`.
+- Find unnamed code for several reports at once with `meaning_packet.py --code-first`. For one job, `packet.py --for` searches by itself.
 - Group code questions with `questions.py pack`, then run `questions.py check` on the answers. See [grouped questions](references/meaning-packets.md#grouped-questions).
 - Survey a folder with [`folder_packet.py`](references/full-guide.md#folder-packet).
 - Count a big tree with `count.py build`, then `count.py report`. See [live directory](references/live-directory.md) for the arguments. The report also says which files have a copy. While it prints `unverified` or a `still to hash` above 0, report copy status as unverified.
@@ -73,6 +73,7 @@ For `meaning_packet.py`:
 ## Produce a checked patch
 
 - Use `workflow.py` from a copy of [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents) already installed on this machine. If there is none, stop and ask the user to install it. It calls `job_packet.py` automatically, so leave `job_packet.py` to it for this job.
+- For a small, targeted change use its `build-review` or `read-write` pair. Name the packet from `packet.py --for slice` in the job's `context` key, so both agents see the callers and tests. For a bigger job use `--for job` and one of its longer recipes.
 - Run `plan` first. Execution needs explicit approval for data, model and spend.
 - Proposals go to a new folder. Applying one needs separate approval.
 - Use only checks the user named or that already exist in the project unchanged by the proposal. A check that executes the proposed code runs in a copy outside the project. If you cannot do that, stop and ask the user.
