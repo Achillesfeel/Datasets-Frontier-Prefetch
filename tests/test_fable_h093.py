@@ -22,7 +22,8 @@ def test_h093_wrong_case_gets_disk_spelling(tmp_path, monkeypatch):
         os.link(tmp_path / "main.py", tmp_path / "Main.py")
     except OSError:
         pass                                  # a case-insensitive volume: the name already opens the file
-    assert (tmp_path / "Main.py").exists()
+    if not (tmp_path / "Main.py").exists():   # the link was refused for another reason: nothing here imitates the volume
+        raise unittest.SkipTest("volume is case-sensitive and has no hard links")
     real = os.listdir
     monkeypatch.setattr(os, "listdir", lambda p=".": [n for n in real(p) if n != "Main.py"])
     monkeypatch.setattr(Path, "resolve", lambda self, strict=False: Path(os.path.abspath(self)))

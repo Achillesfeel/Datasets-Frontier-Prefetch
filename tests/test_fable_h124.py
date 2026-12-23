@@ -22,7 +22,7 @@ def test_h124_close_reports_lane_json_write_failure(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(lane, "walk", lambda r: {})
 
     def refuse(lane_dir, new_info):
-        raise PermissionError(13, "LANE.json is in use by another process")
+        raise PermissionError(13, "in use by another process")      # no file name: the tool has to give it
 
     monkeypatch.setattr(lane, "write_lane", refuse)
     code = lane.main(["close", str(folder)])      # the current code lets the PermissionError out here

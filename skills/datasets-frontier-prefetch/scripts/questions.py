@@ -106,6 +106,8 @@ def pack(args):
                    if p.name.lower().endswith(".md") and not p.name.startswith("._"))
     if args.retry:
         names = [row["packet"] for row in load_retry(args.retry) if row["status"] == "needs_context"]
+        if not names:
+            raise ValueError(f"nothing to retry: no needs_context rows in {args.retry}")
     if len(set(names)) != len(names) or not names:
         raise ValueError("need at least one distinct packet, no duplicates")
     tasks = []
@@ -143,6 +145,9 @@ LINE_COMMENT = {".sql": "--", ".lua": "--", ".hs": "--", ".clj": ";", ".erl": "%
 BLOCK_COMMENT = frozenset((".c", ".cc", ".cjs", ".cpp", ".cs", ".css", ".cxx", ".dart", ".go", ".gradle", ".h", ".hh", ".hpp", ".java",
                            ".js", ".jsx", ".kt", ".kts", ".less", ".m", ".mjs", ".mm", ".php", ".proto", ".rs", ".scala", ".scss",
                            ".sql", ".svelte", ".swift", ".tf", ".ts", ".tsx", ".vue"))
+NESTED = frozenset((".kt", ".kts", ".rs", ".scala", ".swift"))    # a /* inside a /* */ opens another one
+# Other multi-line comment marks, by extension.
+BLOCK_MARKS = {".ps1": ("<#", "#>"), ".psm1": ("<#", "#>"), ".rb": ("=begin", "=end"), ".lua": ("--[[", "]]"), ".hs": ("{-", "-}")}
 
 
 def shown_in(body, rel, line, quote):
@@ -205,17 +210,51 @@ def in_docstring(lines, line):
     return False
 
 
-def in_block(lines, line):
+def in_block(lines, line, opener="/*", closer="*/"):
     """True inside a /* */ comment that opened at the start of an earlier line. One opened after code is not looked
-    for: "/*" can sit in a string, and code must not be taken for a comment."""
-    if lines[line-1].partition("*/")[2].strip():
+    for: "/*" can sit in a string, and code must not be taken for a comment. Other marks work the same way."""
+    if lines[line-1].partition(closer)[2].strip():
         return False                        # code follows the end of the comment
     for text in reversed(lines[:line-1]):
-        if "*/" in text:
+        if closer in text:
             return False
-        if text.lstrip().startswith("/*"):
+        if text.lstrip().startswith(opener):
+            return not text.lstrip().startswith("{-#")    # the body of a Haskell pragma is code
+    return False
+
+
+def line_comment(kind, text):
+    """True when this rest of a line, after a block comment, is a line comment."""
+    mark = LINE_COMMENT.get(kind)
+    return (text.startswith("//") or bool(mark) and mark != "<!--" and text.startswith(mark)
+            or kind == ".php" and text.startswith("#") and not text.startswith("#["))
+
+
+def only_block_comments(text, kind=""):
+    """True for a line that starts with /* and holds no code: /* static */ int run() is code."""
+    while text.startswith("/*"):
+        depth, at = 0, 0
+        for mark in re.finditer(r"/\*|\*/", text):
+            depth = depth + 1 if mark[0] == "/*" and (not depth or kind in NESTED) else depth - (mark[0] == "*/")
+            if not depth:
+                at = mark.end()
+                break
+        text = text[at:].strip() if at else ""
+        if not text or line_comment(kind, text):
             return True
     return False
+
+
+def in_marked_block(kind, text, lines, line):
+    """True or False for a line that opens or sits inside this language's own block comment, else None."""
+    opener, closer = BLOCK_MARKS[kind]
+    if text.startswith(opener) and not text.startswith("{-#"):    # a Haskell pragma is code
+        rest = text[len(opener):].partition(closer)[2].strip()
+        return not rest or line_comment(kind, rest)
+    if lines and in_block(lines, line, opener, closer):
+        return True
+    # Past this line's closing mark is code, even where the mark itself looks like a line comment (#> in PowerShell).
+    return False if lines and text.startswith(closer) and in_block(lines[:line-1] + [""], line, opener, closer) else None
 
 
 def in_markup_comment(lines, line):
@@ -236,14 +275,20 @@ def in_markup_comment(lines, line):
 def comment(rel, quote, lines=(), line=1):
     """True for a comment or docstring line. The file's lines show whether it sits inside a longer one."""
     text, kind = quote.strip(), Path(rel).suffix.lower()
+    if kind in BLOCK_MARKS:
+        marked = in_marked_block(kind, text, lines, line)
+        if marked is not None:
+            return marked
     # PHP: # starts a comment, but #[ opens a PHP 8 attribute, which is code.
     if text.startswith("#") and (kind in HASH_COMMENT or kind == ".php" and not text.startswith("#[")):
         return not (line == 1 and text.startswith("#!"))    # a shebang is code
     if LINE_COMMENT.get(kind) == "<!--" and in_markup_comment(lines or [text], line if lines else 1):
         return True
-    return bool(text.startswith(COMMENT) or kind in LINE_COMMENT and LINE_COMMENT[kind] != "<!--" and text.startswith(LINE_COMMENT[kind])
+    python = lines and kind in (".py", ".pyi", ".pyw")    # in_docstring tells a docstring from code that starts with a string
+    return bool(text.startswith("//") or only_block_comments(text, kind) or not python and text.startswith(COMMENT[2:])
+            or kind in LINE_COMMENT and LINE_COMMENT[kind] != "<!--" and text.startswith(LINE_COMMENT[kind])
             or lines and kind in BLOCK_COMMENT and in_block(lines, line)
-            or lines and kind in (".py", ".pyi", ".pyw") and in_docstring(lines, line))
+            or python and in_docstring(lines, line))
 
 
 class Unverified(ValueError):
@@ -352,13 +397,24 @@ def check(args):
                 launches.append(loads(s))
             except ValueError as exc:
                 raise ValueError(f"results.jsonl line {number} is not valid JSON ({exc})") from None
-    latest, succeeded, mismatched = {}, {}, set()
+    latest, succeeded, mismatched, malformed = {}, {}, set(), set()
     for launch in launches:
         if (not isinstance(launch, dict) or not isinstance(launch.get("answer"), str)
                 or not isinstance(launch.get("packet", ""), str)
                 or not isinstance(launch.get("ok", False), bool)):
-            raise ValueError("malformed receipt in results.jsonl")
+            # A failed attempt for the batch it names, so the other batches still get their rows. One that names none is skipped.
+            answer, origin = (launch.get("answer"), launch.get("packet")) if isinstance(launch, dict) else (None, None)
+            if isinstance(answer, str):
+                filename = basename(answer)
+            elif isinstance(origin, str):
+                filename = basename(origin).rpartition(".")[0] + ".answer.md"
+            else:
+                continue
+            latest[filename] = False
+            malformed.add(filename)
+            continue
         filename = basename(launch["answer"])
+        malformed.discard(filename)
         if "packet" in launch and basename(launch["packet"]) != filename.removesuffix(".answer.md") + ".md":
             mismatched.add(filename)
         latest[filename] = launch.get("ok") is True
@@ -370,6 +426,8 @@ def check(args):
             filename = stem + ".answer.md"
             if filename in mismatched:
                 raise ValueError("receipt packet does not match this answer's input file")
+            if filename in malformed:
+                raise ValueError("malformed receipt in results.jsonl")
             if not latest.get(filename) or succeeded.get(filename) != 1:
                 raise ValueError("last attempt failed, or missing or repeated success")
             text = read(args.job / "in", stem + ".md")

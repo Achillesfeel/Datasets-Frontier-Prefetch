@@ -1,18 +1,22 @@
 """The holder reads only what a refresh would index: never a path outside the root, a secret, or a skipped folder."""
+import importlib.util
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "skills" / "datasets-frontier-prefetch" / "scripts"))
-try:
-    import holder
-except ImportError as exc:                       # numpy or onnxruntime missing on this machine
+# Skip only for the one package holder.py needs at import. Any other ImportError is a fault in the holder and
+# must fail here, or the guard below would go unchecked without a word.
+if importlib.util.find_spec("numpy") is None:
     holder = None
-    REASON = str(exc)
+    REASON = "holder needs numpy, which is not installed"
+else:
+    import holder
+    REASON = ""
 
 
-@unittest.skipIf(holder is None, "holder needs numpy")
+@unittest.skipIf(holder is None, REASON)
 class ReadableTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -56,7 +60,7 @@ class ReadableTests(unittest.TestCase):
         self.assertTrue(self.held.confirm("src/app.py",1,"LIMIT = 300")["on_that_exact_line"])
 
 
-@unittest.skipIf(holder is None, "holder needs numpy")
+@unittest.skipIf(holder is None, REASON)
 class CardTests(unittest.TestCase):
     def test_a_stalled_embedding_is_seen_and_a_normal_one_is_not(self):
         import time
@@ -72,14 +76,20 @@ class CardTests(unittest.TestCase):
 
     def test_release_never_waits_behind_a_running_embedding(self):
         import threading
-        import time
         h = holder.Held.__new__(holder.Held)
         h.gpu_lock, h.gpu, h.gpu_used, h.gpu_releases = threading.Lock(), object(), 0, 0
+        got = []
+        # On its own thread: a release that waits for the lock then fails here instead of hanging the run.
+        worker = threading.Thread(target=lambda: got.append(h.release_gpu(1)), daemon=True)
         h.gpu_lock.acquire()                                # a stuck embedding holds the card
-        t = time.monotonic()
-        self.assertFalse(h.release_gpu(1))
-        self.assertLess(time.monotonic() - t, 0.5)
-        h.gpu_lock.release()
+        try:
+            worker.start()
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive(), "release_gpu waited for the lock an embedding holds")
+        finally:
+            h.gpu_lock.release()
+            worker.join(timeout=2)
+        self.assertEqual(got, [False])
         self.assertTrue(h.release_gpu(1))                   # idle and free: released
         self.assertIsNone(h.gpu)
 

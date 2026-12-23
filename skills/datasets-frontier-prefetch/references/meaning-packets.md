@@ -25,7 +25,7 @@ python -I -B scripts/meaning_packet.py --root PROJECT --report REPORTS/one.md --
 - Open the file named in `out` and confirm that it shows relevant code. A weak match can still return `ok`.
 - Find the larger packet in `PACKETS-trial/wide`.
 
-Broaden to a folder of reports once that packet looks right. The project is indexed once for all the reports in a run, so pass related reports together.
+Broaden to a folder of reports once that packet shows the function or symbol the report asks about. If it does not, add a symbol name or a word from the code to the report and rerun in a new folder. The project is indexed once for all the reports in a run, so pass related reports together.
 
 ~~~bash
 python -I -B scripts/meaning_packet.py --code-first --root PROJECT --reports-dir REPORTS --out-dir PACKETS --max-bytes 8000 --wide-bytes 24000
@@ -75,7 +75,7 @@ Meaning ranking is optional. It needs Python packages and a local ONNX embedding
 
   `python -m pip install numpy tokenizers onnxruntime`
 
-The model folder needs `tokenizer.json` and either `model.onnx` or `onnx/model.onnx`. `BAAI/bge-small-en-v1.5` (133 MB) is a good first model. Use that environment's Python to probe it.
+The model folder needs `tokenizer.json` and either `model.onnx` or `onnx/model.onnx`. `BAAI/bge-small-en-v1.5` (133 MB) is a good first model. If no such folder exists yet, ask the user to download the model's ONNX files into `MODEL`, or to approve your download command. Use that environment's Python to probe it.
 
 ~~~bash
 python -I -B scripts/meaning_packet.py --probe --model-dir MODEL
@@ -153,13 +153,13 @@ Keep the generated inputs, steps and receipts together. The checker rejects chan
 
 Fix failed rows first, because `pack` cannot see missing packets. Keep each job inside one project and permission boundary.
 
-Pack only packets for implementation questions. For a question about tests or docs, read its packet yourself, because `check` gives exit 1 for any answer that cites them.
+Pack only packets for implementation questions. Put reports about tests or docs in their own reports folder and build them into their own output folder, so `pack` never sees them. Read those packets yourself, because `check` gives exit 1 for any answer that cites tests or docs.
 
 ~~~bash
 python -I -B scripts/questions.py pack PACKETS JOB --size 4
 ~~~
 
-- Expect exit 0 and the right `questions` count. `JOB` must not already exist.
+- Expect exit 0 and a `questions` count equal to the number of main packets in `PACKETS`, one per report with `"ok": true`. `JOB` must not already exist.
 - Launch with `run_oneshot.py` from [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents): `--prompt-file JOB/steps.txt --packets-dir JOB/in --out-dir JOB/out`. Its [commands page](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents/blob/main/skills/datasets-frontier-bare-agents/references/commands.md#grouped-questions) has the full line.
 - Run it with the free `--plan` first, and check that against the job’s approval and remaining allowance. Leave out `--contract`: the generated steps set their own answer form.
 
@@ -182,7 +182,7 @@ python -I -B scripts/questions.py pack PACKETS/wide SECOND --retry checked.json
 ~~~
 
 - Save `checked.json` as UTF-8 with or without a byte order mark, or as UTF-16 with a byte order mark.
-- Check that the existing approval and remaining allowance cover `SECOND`.
+- Run the launcher's free `--plan` for `SECOND` and check that the existing approval and remaining allowance cover it. If they do, launch it the same way as `JOB`: `--prompt-file SECOND/steps.txt --packets-dir SECOND/in --out-dir SECOND/out`. If they do not, stop and ask the user.
 
 ~~~bash
 python -I -B scripts/questions.py check PACKETS/wide SECOND --root PROJECT > checked-second.json

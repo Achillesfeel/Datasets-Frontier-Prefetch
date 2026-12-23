@@ -20,12 +20,12 @@ def test_h129_probe_clock_and_rows(monkeypatch):
         fell_back = False
 
         def __init__(self, given, device, batch=mp.DEFAULT_BATCH, pool="cls"):
-            self.device, self.budget = device, mp.budget_for(batch)
+            self.device = device
 
         def embed(self, texts):
-            # The rows the real embed computes: a card pads every call to budget // length rows.
-            for length, where in mp.plan([122] * len(texts), self.budget):
-                clock["rows"] += len(where) if self.device == "cpu" else max(1, self.budget // length)
+            # By hand: the probe's 4 rows of 512 tokens are 2,048 tokens, a sample chunk is 122 tokens and goes in the
+            # 128 bucket, so a card call holds 16 rows; the 32-chunk sample is two full calls, 32 rows on any device.
+            clock["rows"] += 32
 
     fake_time = types.SimpleNamespace(time=lambda: 1000.0, perf_counter=lambda: clock["rows"] / 1024,
                                       sleep=lambda seconds: None)

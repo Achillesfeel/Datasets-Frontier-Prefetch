@@ -42,7 +42,7 @@ def test_x135_out_made_after_check_is_not_replaced(tmp_path, monkeypatch):
     with pytest.raises(FileExistsError):
         job.write_job(root, ["one.py"], out, 300_000)
     assert out.is_dir() and not any(out.iterdir())
-    assert [p.name for p in base.iterdir()] and not any(p.name.startswith("tmp") for p in base.iterdir())
+    assert sorted(p.name for p in base.iterdir()) == ["job", "project"]   # no staging folder left, under any name
 
     # A new OUT still works under the same POSIX conditions.
     out.rmdir()

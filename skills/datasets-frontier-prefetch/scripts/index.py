@@ -45,6 +45,7 @@ EMBED_AT = 1024           # new chunks gathered before the card is called
 READERS = 16              # files read at once: an SSD answers several requests together
 METER_S = 10              # seconds between meter lines
 UNSEEN_EXIT = 3           # build refused: the scan could not list a folder or measure a file
+STOP_SLACK_NS = 2_000_000_000      # FAT and exFAT keep modified times to 2 seconds, rounded down
 
 
 class Meter:
@@ -95,34 +96,44 @@ def build_index(a, hold_signals, caught):
     root, out = Path(a.root), Path(a.index)
     left = stop_mtime(out)    # a STOP file from before this build; an importer's build starts here, a script's at STARTED
     started = getattr(a, "started", None)
-    if left is not None and started is not None and left >= started:
+    if left is not None and started is not None and left >= started - (STOP_SLACK_NS if left % STOP_SLACK_NS == 0 else 0):
         left = None           # made while the modules were loading: it is meant for this build
     if (out / "LIVE.json").exists():
         raise SystemExit("index already held; refresh through the bridge instead")
     root = count.bind_root(root, out, ("manifest.json", "files.jsonl", "vectors-*.npy"))
     saver = save.Saver(out, Path(a.model).name, a.max_tokens)
-    if left is not None and stop_mtime(out) == left:      # left from an earlier stop; a newer one is honoured
-        (out / "STOP").unlink(missing_ok=True)
-        print("removed a STOP file made before this build started", file=sys.stderr, flush=True)
-    t = time.perf_counter()
-    unseen = []               # folders the scan could not list and files it could not measure
-    texts = [(rel, size) for rel, size in mp.folder_packet.scan(root, unseen=unseen)[0]
-             if Path(rel).suffix.lower() in mp.CODE and size <= mp.MAX_FILE_BYTES]
-    scan_s = time.perf_counter() - t
-    if unseen:                # not seen is not deleted: refuse before anything is removed from the index
-        saver.close()
-        names = ", ".join(mp.folder_packet.printable(n) for n in unseen[:10]) + (", ..." if len(unseen) > 10 else "")
-        print(f"build refused: {len(unseen):,} folders or files under {root} could not be listed or measured ({names}). "
-              f"Nothing was removed from the index; run build again when they can be read.", file=sys.stderr, flush=True)
-        raise SystemExit(UNSEEN_EXIT)
-    todo = to_do(root, texts, saver.done)
-    if todo:
-        g = gpu.Gpu(a.model, max_tokens=a.max_tokens, token_budget=a.token_budget)
-    else:                                        # nothing to embed: the meter only needs zero counters
-        g = types.SimpleNamespace(device="not loaded", seconds={"tokenise": 0.0, "card": 0.0}, chunks=0)
-    hold_signals()            # from here on the index changes; before this a kill loses nothing and stays immediate
-    a.changing = True         # main reads this: a failure from here on is not a wrong command line
-    saver.remove_files(set(saver.done).difference(rel for rel, _ in texts))
+    try:
+        if left is not None and stop_mtime(out) == left:      # left from an earlier stop; a newer one is honoured
+            try:
+                (out / "STOP").unlink(missing_ok=True)
+                print("removed a STOP file made before this build started", file=sys.stderr, flush=True)
+            except OSError as exc:        # read-only, open in another program, or a folder: the loop below stops at it
+                print(f"could not remove a STOP file made before this build started ({exc}); remove it by hand",
+                      file=sys.stderr, flush=True)
+        t = time.perf_counter()
+        unseen = []               # folders the scan could not list and files it could not measure
+        texts = [(rel, size) for rel, size in mp.folder_packet.scan(root, unseen=unseen)[0]
+                 if Path(rel).suffix.lower() in mp.CODE and size <= mp.MAX_FILE_BYTES]
+        scan_s = time.perf_counter() - t
+        if unseen:                # not seen is not deleted: refuse before anything is removed from the index
+            names = ", ".join(mp.folder_packet.printable(n) for n in unseen[:10]) + (", ..." if len(unseen) > 10 else "")
+            print(f"build refused: {len(unseen):,} folders or files under {root} could not be listed or measured ({names}). "
+                  f"Nothing was removed from the index; run build again when they can be read.", file=sys.stderr, flush=True)
+            raise SystemExit(UNSEEN_EXIT)
+        todo = to_do(root, texts, saver.done)
+        if todo:
+            g = gpu.Gpu(a.model, max_tokens=a.max_tokens, token_budget=a.token_budget)
+        else:                                        # nothing to embed: the meter only needs zero counters
+            g = types.SimpleNamespace(device="not loaded", seconds={"tokenise": 0.0, "card": 0.0}, chunks=0)
+        hold_signals()            # from here on the index changes; before this a kill loses nothing and stays immediate
+        a.changing = True         # main reads this: a failure from here on is not a wrong command line
+        saver.remove_files(set(saver.done).difference(rel for rel, _ in texts))
+    except BaseException:         # a failed scan, a model that does not load, a locked journal: the saver is not left open
+        try:
+            saver.close()
+        except Exception as exc:  # must not hide the failure that brought us here
+            print(f"could not save the index after a failure: {exc!r}", file=sys.stderr, flush=True)
+        raise
     print(f"scan: {len(texts):,} text files in {scan_s:.0f}s ({len(texts) / max(scan_s, 1e-6):,.0f} files/s) | already indexed "
           f"{len(texts) - len(todo):,} | to do {len(todo):,} | on disk {len(saver.known):,} chunks | card {g.device}", flush=True)
     stop = threading.Event()
@@ -217,6 +228,8 @@ def build_index(a, hold_signals, caught):
                     signal.signal(signal.SIGINT, old)
             if got and callable(old):
                 old(*got[0])               # the held Ctrl-C is delivered now, to the handler that was there
+            elif got and old == signal.SIG_DFL:
+                signal.raise_signal(signal.SIGINT)     # no handler to call: the default one acts on it; an ignored one stays dropped
         while held:               # every chunk of these files is with the saver now
             saver.add_file(held.popleft())
 
@@ -306,7 +319,11 @@ def build(a):
 
 def status(a):
     m = json.loads((Path(a.index) / "manifest.json").read_text(encoding="utf-8"))
-    size = sum(f.stat().st_size for f in Path(a.index).iterdir() if f.is_file())
+    size = 0
+    for f in Path(a.index).iterdir():
+        with contextlib.suppress(OSError):     # a running build renames and removes files: one gone since the listing counts as nothing
+            if f.is_file():
+                size += f.stat().st_size
     print(json.dumps({"files": m["files"], "vectors": m["vectors"], "shards": len(m["shards"]), "model": m["model"],
                       "max_tokens": m["max_tokens"], "index_mb": round(size / 1e6, 1)}))
 
@@ -329,6 +346,10 @@ def main(started=None):
     a.started = started
     if a.cmd == "build" and a.readers < 1:
         ap.error("--readers must be at least 1")
+    if a.cmd == "build":      # a negative limit is truthy: it would skip the default below and go into the build
+        for flag, least in (("--seconds", 0), ("--max-tokens", 1), ("--token-budget", 0), ("--meter", 0)):
+            if getattr(a, flag[2:].replace("-", "_")) < least:
+                ap.error(f"{flag} must be at least {least}")
     if a.cmd == "build" and not a.token_budget:
         a.token_budget = default_budget(a.max_tokens)
     try:

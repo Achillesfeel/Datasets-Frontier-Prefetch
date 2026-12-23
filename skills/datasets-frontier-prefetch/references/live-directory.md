@@ -22,7 +22,7 @@ No step here spends model tokens. Local work still uses disk, RAM and processor 
 |---|---|---|
 | Count | Read access to the tree | The report distinguishes verified copies from unchecked files |
 | `open` | None for RAM, disk and GPU use on this computer. Say that you opened it, and close it after | `status` shows `held` and `live` as true |
-| `--reserve` | Authority to reserve memory and prevent sleep | The `reserved` notes in `LIVE.json` show what took effect, and name each index file that could not be reserved |
+| `--reserve` | Authority to reserve memory and prevent sleep | The `reserved` notes show what took effect, and name each index file that could not be reserved. Print them with the command under [GPU and reservation](#gpu-and-reservation) |
 | Packets | Write access to the output folder | `packets` holds output for your report |
 | `status`, `compare` | Read access | You get one JSON object |
 | `changed`, `check` | Lane access, as `changed` refreshes the index | You get counts or verdicts |
@@ -84,7 +84,6 @@ python -I -B scripts/bridge.py LANE/index confirm "src/app.py" 12 "def main"
 - Read the printed verdict. The bridge exits 0 for both `CONFIRMED` and `NOT CONFIRMED`.
 - A match can sit within three lines. Look for `on that exact line` when the line number matters.
 - `CONFIRMED` proves the words are in the text the holder read. It does not prove the finding is right.
-- After you upgrade, restart any holder that is still running.
 - `confirm` reads the file on disk each time. The note `unchanged since it was indexed` means the size, timestamp and chunk fingerprints also match.
 - A script confirms faster than an agent. Have agents hand back `path | line | quoted words`, and let a script run `confirm` on each before a dearer model sees them. 57 picks were checked in 0.6 seconds this way.
 
@@ -101,7 +100,9 @@ python -I -B scripts/bridge.py LANE/index ask "Which function reads the input?" 
 
 Set `PREFETCH_LIVE` to the index folder to leave it out of each `bridge.py` command. Use `--model MODEL` on open to select the local model explicitly. The default refresh interval is 60 seconds. Set `--every 0` for manual refreshes. Search results can lag pending edits. Confirm important lines again.
 
-A lane manages `holder.py keep` for you. For a separately built index use `python -I -B scripts/holder.py keep project INDEX --model MODEL` in a dedicated terminal. Use `python -I -B scripts/bridge.py INDEX stop` to finish your standalone holder. Keep each index with one project and one writer.
+A lane manages `holder.py keep` for you. For a separately built index use `python -I -B scripts/holder.py keep project INDEX --model MODEL` in a dedicated terminal. A standalone holder refreshes every 300 seconds by default, so pass `--every 60` to match a lane. Use `python -I -B scripts/bridge.py INDEX stop` to finish your standalone holder. Keep each index with one project and one writer.
+
+After you upgrade the skill, restart any holder that is still running. For a lane, the owner closes it and opens a new one in a fresh directory. For a standalone holder, run `python -I -B scripts/bridge.py INDEX stop` and then `holder.py keep` again.
 
 ## GPU and reservation
 
@@ -111,17 +112,23 @@ A lane manages `holder.py keep` for you. For a separately built index use `pytho
 - In `status`, `holder.card` names the device and `holder.card_held` shows whether the model is loaded.
 - `holder.last_refresh_age_seconds` is the time since the last successful refresh. `holder.keeper_error` and `holder.card_keeper_error` show the last error each background thread survived, with its time. A large age with an error means automatic refreshes are failing; read the file `holder.log` in the lane.
 - `--gpu-idle 120` waits longer before release. `--gpu-idle 0` keeps the model loaded, so ask first on a shared computer.
-- `--reserve` asks Windows to lock the index pieces, pin memory and keep the computer awake. It does not lock the project. On Linux and macOS it reserves nothing, and `status` says so.
+- `--reserve` asks Windows to lock the index pieces, pin memory and keep the computer awake. It does not lock the project. On Linux and macOS it reserves nothing, and the `reserved` notes say so.
 
 ```bash
 python -I -B scripts/lane.py open project LANE --reserve --gpu-idle 120 --note "approved long run"
+```
+
+The `reserved` notes are only in `LANE/index/LIVE.json`, beside the access token, and `status` leaves them out. Print that one key and nothing else from the file:
+
+```bash
+python -I -B -c "import json, sys; print(json.load(open(sys.argv[1], encoding='utf-8'))['reserved'])" LANE/index/LIVE.json
 ```
 
 ## A lane for a big run
 
 The chat that conducts the run owns the lane. Agents inside the run do not open or close it.
 
-For a large tree, you can build the index in stages before `open`. Repeat this command until it prints `finished`.
+For a large tree, you can build the index in stages before `open`. Repeat this command until it prints `finished`. If it exits 3, a folder could not be listed or a file could not be measured: make the paths it names readable before you repeat it. Nothing is removed from the index.
 
 ```bash
 python -I -B scripts/index.py build project LANE/index --model MODEL --seconds 60
@@ -130,13 +137,14 @@ python -I -B scripts/index.py build project LANE/index --model MODEL --seconds 6
 - Pass the same `--model MODEL` to `open`.
 - Stop a build with `--seconds N`, a file named `STOP` in the index folder, or Ctrl-C. The next `build` carries on.
 - `--max-tokens` defaults to 256. Shorter is faster and finds less. On one card with one small model, 128 tokens gave 385 chunks a second and placed 30 of 54 bugs, 256 gave 174 and 35, and 512 gave 56 and 41 (meaning ranking alone). Use 256 to map a big tree, and 512 where finding the exact code matters.
+
+After the run, list the changes and check the findings.
+
 - Save findings as UTF-8, one per line, with tabs between path, line and quoted words. A line starting with `#` is a comment, unless it is a full row for a file whose name starts with `#`.
 
 ```text
 src/app.py	12	def main
 ```
-
-After the run, list the changes and check the findings.
 
 ```bash
 python -I -B scripts/lane.py changed LANE
@@ -182,7 +190,7 @@ These numbers are from one tree of 320,000 files and 12 GB on one laptop, measur
 ## When something fails
 
 - **`held` is false and `live` is not true.** Read `why_not_held`. If it says the holder is not confirmed stopped, check whether the processes it names are still running. If one is, stop here and ask the owner. Otherwise read `index.log` or `holder.log` in the lane. Close the lane, fix the cause and open a new lane in a fresh directory.
-- **`held` is true but `live` is false.** Pause the batch. The holder may be restarting, so check `status` again.
+- **`held` is true but `live` is false.** Pause the batch. The holder may be restarting, so check `status` again every 30 seconds. If `live` is still false after 300 seconds, stop, read `holder.log` in the lane and tell the owner.
 - **`held` is false but `live` is true.** `close` will not stop this holder. The owner can run `python -I -B scripts/bridge.py LANE/index stop`.
 - **The project folder cannot be reached.** Make the folder reachable again. If you opened with `--every 0`, run `python -I -B scripts/bridge.py LANE/index refresh`. Then check `holder.last_refresh_age_seconds` in `status`: it is the time since the last successful refresh. Until a refresh succeeds, the index is kept as it was, and `find` and `ask` answer from it. Files in a folder that cannot be listed stay indexed until they are known to be missing.
 - **`cannot start: port ...`.** Another program listens on the port given to `holder.py --port`. `holder.py` exits 2 before it loads the index and `keep` does not try again. Leave `--port` out to get a free one.
@@ -191,7 +199,7 @@ These numbers are from one tree of 320,000 files and 12 GB on one laptop, measur
 - **Exit 7 from `open`.** The count failed, or `LANE.json` could not be written. Read `error`, then `count.log`.
 - **Exit 7 from `check`.** The output file could not be written. The results are still in the printed JSON.
 - **Exit 7 from `close`.** The lane stays open. Read `error`. The closing page (`LANE/CLOSE.md`, or the `--page` path) could not be written, `LANE/index/LIVE.json` is damaged or the holder has not stopped. Remove `LIVE.json` only when `close` names it, or when you have confirmed that the holder's process has ended. Then close again.
-- **Exit 2, 3 or 4 from `bridge.py`.** Exit 2 means bad usage, including too many arguments: quote any text with spaces, because a quote the shell split up is refused. Exit 3 means no live holder answers, or `LIVE.json` or the answer is broken. Exit 4 means the holder refused the request.
+- **Exit 2, 3 or 4 from `bridge.py`.** Exit 2 means bad usage, including too many arguments: quote any text with spaces, because a quote the shell split up is refused. Exit 2 also means an `--out` file could not be written. Exit 3 means no live holder answers, or `LIVE.json` is broken or the reply is not whole JSON. Exit 3 with `"live": true, "busy": true` means the holder is still working and did not answer in time: ask again and keep to the one holder. Exit 4 means the holder refused the request or gave an answer the bridge cannot read.
 - **Packages seem missing.** `-I` ignores user-site packages. Use a Python environment that contains the optional parts.
 
 ## Limits

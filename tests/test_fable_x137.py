@@ -30,7 +30,7 @@ def test_x137_lane_owned_by_another_login(tmp_path, monkeypatch, capsys):
         return denied(file) if Path(file).name == "open.lock" else builtins.open(file, *args, **kw)
 
     def fake_write(self, *args, **kw):
-        return denied(self) if self.name == "LANE.json.tmp" else real_write(self, *args, **kw)
+        return denied(self) if self.name.startswith("LANE.json.") and self.name.endswith(".tmp") else real_write(self, *args, **kw)
 
     def fake_mkdir(self, *args, **kw):
         return denied(self) if self == fresh else real_mkdir(self, *args, **kw)

@@ -1,5 +1,5 @@
 """Regression tests for the 2026-11-28 fixes: one test per known issue (see SKILL.md)."""
-import contextlib, importlib.util, io, json, subprocess, time, tempfile
+import contextlib, importlib.util, io, json, subprocess, tempfile, threading
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -99,12 +99,11 @@ class FixTests(unittest.TestCase):
         self.assertEqual((code3, rows(out3)[0]["ok"]), (1, False))
 
     def test_p10_deadline_cuts_a_hung_call(self):
-        real_sleep = time.sleep
+        done = threading.Event()
         def r(cmd, **k):
             if cmd[-1] == "slow":
-                real_sleep(4)
+                done.wait(5)  # hangs until main has returned; a main that waits for it gets an ok row, not 124
             return cp(cmd, 0, b"1")
-        t = time.time()
         out, err = io.StringIO(), io.StringIO()
         with patch.object(batch, "find_gh", return_value="gh"), patch.object(batch.subprocess, "run", side_effect=r), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -112,9 +111,9 @@ class FixTests(unittest.TestCase):
                 batch.main(["--deadline", "1", "fast", "slow"])
             except SystemExit:
                 pass
-        el = time.time() - t
+            finally:
+                done.set()  # no worker is left waiting
         byp = {x["path"]: x for x in rows(out.getvalue())}
-        self.assertLess(el, 3.5)
         self.assertEqual(byp["slow"]["exit"], 124)
         self.assertTrue(byp["fast"]["ok"])
 
@@ -202,7 +201,7 @@ class LaunchFixTests(unittest.TestCase):
         code, out, err = cli(batch, ["--jq", ".title", "--first-line", "--paginate", "repos/a/b/issues"],
                              lambda cmd, **k: cp(cmd, 0, b"t\n"))
         self.assertEqual(code, 2)
-        self.assertIn("--paginate", err)
+        self.assertIn("--first-line cannot be combined with --paginate", err)  # the usage line names every option
 
     def test_first_line_needs_a_filter_for_every_endpoint(self):
         d = tempfile.mkdtemp(); f = Path(d, "l.txt"); f.write_text("a\t.x\nb\n", encoding="utf-8")

@@ -1,7 +1,8 @@
 """A failed `lane.py open` leaves no holder behind, and the lane says what really happened. Offline, with stand-ins.
 
-The stand-in holder.py has the real one's two levels: `keep` runs `start` as its child. `start` adds a byte to
-`beat` ten times a second until the file `quit` appears, so a growing file means a holder that is still running.
+The stand-in holder.py has the real one's two levels: `keep` runs `start` as its child. `start` writes its process
+id to `pid`, then adds a byte to `beat` ten times a second until the file `quit` appears. The tests ask the system
+whether that process is there: a holder starved of the processor for a second is still a running holder.
 """
 import contextlib
 import io
@@ -34,15 +35,42 @@ if sys.argv[1] == "keep":
             time.sleep(0.05)
         sys.exit(9)
     sys.exit(subprocess.run(cmd).returncode)
-if mode == "live at the last moment":
-    index.mkdir(exist_ok=True)
-    (index / "LIVE.json").write_text(json.dumps({"pid": os.getpid()}))
+(here / "pid").write_text(str(os.getpid()))         # before the first beat: where `beat` is, this is whole
 end = time.monotonic() + 60
 while time.monotonic() < end and not (here / "quit").exists():
     with open(here / "beat", "a") as f:
         f.write(".")
     time.sleep(0.1)
 '''
+
+
+def ended(pid, wait):
+    """True when that process has gone, at once or within `wait` seconds. Asked of the system, not of lane.py."""
+    if os.name == "nt":
+        import ctypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype = ctypes.c_void_p               # a handle is a pointer: an int would cut it short
+        k.WaitForSingleObject.argtypes, k.CloseHandle.argtypes = [ctypes.c_void_p, ctypes.c_uint32], [ctypes.c_void_p]
+        handle = k.OpenProcess(0x00100000, False, pid)        # SYNCHRONIZE: enough to wait, not to end it
+        if not handle:
+            if ctypes.get_last_error() != 87:                 # ERROR_INVALID_PARAMETER: no process has this id
+                raise ctypes.WinError(ctypes.get_last_error())
+            return True
+        try:
+            return k.WaitForSingleObject(handle, int(wait * 1000)) == 0
+        finally:
+            k.CloseHandle(handle)
+    end = time.monotonic() + wait
+    while True:
+        try:
+            os.kill(pid, 0)                                   # signal 0 sends nothing, it only asks
+        except ProcessLookupError:
+            return True
+        except OSError:
+            pass
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.02)
 
 
 class FailedOpen(unittest.TestCase):
@@ -61,14 +89,23 @@ class FailedOpen(unittest.TestCase):
 
     def end_stand_in(self):
         (self.here / "quit").touch()
-        end = time.monotonic() + 10
-        while self.running() and time.monotonic() < end:
-            pass
+        self.running(10)                                      # it looks for `quit` ten times a second
 
-    def running(self):
-        size = self.beat.stat().st_size if self.beat.exists() else 0
-        time.sleep(1)
-        return self.beat.exists() and self.beat.stat().st_size > size
+    def running(self, wait=0):
+        """Whether the stand-in holder is still there after `wait` seconds; it returns as soon as it has gone."""
+        if not self.beat.exists():
+            return False
+        return not ended(int((self.here / "pid").read_text()), wait)
+
+    def last_moment(self):
+        """The clock of a holder that goes live just as the wait runs out: its notice appears with the very reading
+        that says the time is up, so no earlier look can have seen it. Never at the first reading, which sets the end."""
+        self.readings += 1
+        if self.readings == 1 or not self.beat.exists():
+            return time.monotonic()
+        self.note.parent.mkdir(exist_ok=True)
+        self.note.write_text(json.dumps({"pid": int((self.here / "pid").read_text())}), encoding="utf-8")
+        return time.monotonic() + 10_000
 
     def clock(self):
         """The wait runs out as soon as the holder is known to run, however slow the machine is."""
@@ -88,7 +125,7 @@ class FailedOpen(unittest.TestCase):
 
     def assert_stopped(self):
         self.assertTrue(self.beat.exists(), "the stand-in holder never ran")
-        self.assertFalse(self.running(), "the holder is still running after open returned")
+        self.assertFalse(self.running(2), "the holder is still running after open returned")
 
     def test_a_timeout_stops_the_holder_and_the_status_is_true(self):
         code, out = self.open()
@@ -125,7 +162,9 @@ class FailedOpen(unittest.TestCase):
         self.assert_stopped()
 
     def test_a_holder_live_at_the_last_moment_is_kept(self):
-        _, out = self.open("live at the last moment")
+        self.readings = 0
+        _, out = self.open(clock=self.last_moment)
+        self.assertGreater(self.readings, 1)
         self.assertTrue(out["held"], out["why_not_held"])
         self.assertTrue(self.running())
 

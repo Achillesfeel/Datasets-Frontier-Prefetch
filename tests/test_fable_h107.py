@@ -11,6 +11,7 @@ import direct_run
 import importlib.util
 import signal
 import sys
+import threading
 import types
 import unittest.mock
 from pathlib import Path
@@ -58,7 +59,19 @@ stubs = {
 }
 
 
-def test_h107_batch_not_added_twice_on_ctrl_c(tmp_path, monkeypatch):
+def test_h107_batch_not_added_twice_on_ctrl_c(tmp_path, monkeypatch, capsys):
+    if threading.current_thread() is not threading.main_thread():
+        raise unittest.SkipTest("a signal handler can only be set from the main thread")
+    old = signal.signal(signal.SIGINT, signal.default_int_handler)      # SIGINT can be inherited as ignored
+    try:
+        hand_over(tmp_path, monkeypatch)
+    finally:
+        signal.signal(signal.SIGINT, old)
+    assert calls == [["h1"]]
+    assert capsys.readouterr().out.splitlines()[-1].startswith("stopped by Ctrl-C"), "the Ctrl-C never arrived"
+
+
+def hand_over(tmp_path, monkeypatch):
     with unittest.mock.patch.dict(sys.modules, stubs):
         spec = importlib.util.spec_from_file_location("index_h107", scripts / "index.py")
         index = importlib.util.module_from_spec(spec)
@@ -70,7 +83,6 @@ def test_h107_batch_not_added_twice_on_ctrl_c(tmp_path, monkeypatch):
     (root / "a.py").write_text("x = 1\n", encoding="utf-8")
     calls.clear()
     index.build(NS(root=str(root), index=str(out), model="m", max_tokens=256, token_budget=4096, seconds=0, readers=1, meter=0))
-    assert calls == [["h1"]]
 
 
 load_tests = direct_run.loader(globals())

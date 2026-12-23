@@ -99,8 +99,10 @@ class Count(unittest.TestCase):
         run("report", str(self.index))
         marker = (self.index / "ROOT.sha256").read_bytes()
         self.assertRegex(marker, rb"^[a-f0-9]{64}\n$")
+        # The temp folder's own name: the root itself is stored with / and doubled \\ in JSON, never as Windows writes it.
+        own = os.fsencode(Path(self.tmp.name).name)
         for p in self.index.iterdir():
-            self.assertNotIn(os.fsencode(self.root), p.read_bytes())
+            self.assertNotIn(own, p.read_bytes(), p.name)
         self.assertEqual(count.bind_root(self.root / "a/..", self.index, create=False), self.root.resolve())
         other = self.root.parent / "second"
         other.mkdir()
@@ -171,7 +173,10 @@ class Count(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix", "requires POSIX file names")
     def test_real_posix_bytes_survive_and_newlines_are_excluded(self):
         for raw in (b"a-\xff", b"b-\xfe", b"bad\nrow"):
-            (self.root / os.fsdecode(raw)).write_bytes(b"sample")
+            try:
+                (self.root / os.fsdecode(raw)).write_bytes(b"sample")
+            except OSError as e:        # macOS (APFS) refuses a name that is not UTF-8: nothing to test on such a disk
+                self.skipTest(f"this disk refuses the file name {raw!r}: {e}")
         self.assertIn("line breaks: 1", run("build", str(self.root), str(self.index)))
         files, hashes = count.load(self.index)
         self.assertTrue({b"a-\xff", b"b-\xfe"}.issubset({os.fsencode(name) for name in hashes}))
@@ -187,7 +192,16 @@ class Count(unittest.TestCase):
                                  str(self.index)], capture_output=True, timeout=15, check=True)
         self.assertIn("日本語", result.stdout.decode("utf-8"))
 
-    def test_walk_opens_nothing_and_follows_no_link(self):
+    def test_walk_opens_nothing(self):
+        # Apart from the link test: an account that cannot create links still checks this.
+        opened = AssertionError("walk opened a file")
+        with patch("builtins.open", side_effect=opened), patch("io.open", side_effect=opened), \
+                patch.object(count.os, "open", side_effect=opened), patch.object(count, "file_hash", side_effect=opened):
+            names = [f[0] for f in count.walk(str(self.root))]
+        self.assertIn("a/one.txt", names)
+        self.assertIn("a/.env", names)
+
+    def test_walk_follows_no_link(self):
         try:
             os.symlink(self.tmp.name, self.root / "loop", target_is_directory=True)
         except OSError:

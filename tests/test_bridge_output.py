@@ -6,7 +6,12 @@ read as bad usage: it printed "CONFIRMED", then its usage text, and exited 2.
 
 A small stand-in holder answers on 127.0.0.1 with lines that hold such characters. Each command must exit 0
 and write UTF-8.
+
+The fault needs a pipe that cannot hold one of the characters sent. Where the pipe is UTF-8 already (Linux, macOS,
+a Windows PC set to UTF-8) or another code page that has them all (cp936), these tests pass with or without the
+fix, so they skip there. cp932 has the arrow but no long dash: they run there.
 """
+import functools
 import json
 import subprocess
 import sys
@@ -25,6 +30,23 @@ ANSWERS = {
     "/ask": {"packet": "# packet\n" + TEXT + "\n"},
     "/copies": {"path": "a.md", "copies": [TEXT]},
 }
+
+
+def pipe_encoding():
+    # What a child started as the page says gives a piped stdout before the bridge changes it.
+    r = subprocess.run([sys.executable, "-I", "-B", "-c", "import sys; print(sys.stdout.encoding)"],
+                       capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+    return r.stdout.decode("ascii", "replace").strip()
+
+
+@functools.lru_cache(maxsize=None)
+def pipe_holds_every_text():
+    try:
+        # All the stand-in sends, not the arrow alone: one character the pipe lacks is enough for the fault.
+        (TEXT + json.dumps(ANSWERS, ensure_ascii=False)).encode(pipe_encoding())
+    except (UnicodeEncodeError, LookupError):     # an unknown name: run the tests
+        return False
+    return True
 
 
 class Holder(BaseHTTPRequestHandler):
@@ -64,7 +86,12 @@ class BridgeOutputTests(unittest.TestCase):
                            capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
         return r.returncode, r.stdout.decode("utf-8"), r.stderr.decode("utf-8", "replace")
 
+    def needs_a_pipe_that_lacks_a_character(self):
+        if pipe_holds_every_text():
+            self.skipTest("a pipe here can hold every character sent, so this passes without the fix: it needs a code page such as cp1252")
+
     def check(self, *args):
+        self.needs_a_pipe_that_lacks_a_character()
         code, out, err = self.run_bridge(*args)
         self.assertEqual(code, 0, f"exit {code}\nstdout:\n{out}\nstderr:\n{err}")
         self.assertIn("→", out)
@@ -93,6 +120,7 @@ class BridgeOutputTests(unittest.TestCase):
 
     def test_a_refusal_holding_an_arrow_is_printed(self):
         # The stand-in refuses /stop with 403 and an arrow in its text: exit 4, the text printed whole.
+        self.needs_a_pipe_that_lacks_a_character()
         code, out, err = self.run_bridge("stop")
         self.assertEqual(code, 4, f"stdout:\n{out}\nstderr:\n{err}")
         self.assertIn(TEXT, out)

@@ -24,7 +24,7 @@ python -I -B scripts/prefetch.py --jq .name --first-line licenses/mit licenses/a
 - Write repository paths in full, such as `repos/OWNER/REPO/commits/REF`.
 - Never use `{owner}`, `{repo}`, `:owner`, `:repo` or `:branch`. `gh` may fill them from the wrong local repository, so the helper refuses these five and any brace. Only a colon right before `owner`, `repo` or `branch` is refused: write it as `%3A`, as in `q=user%3Aowner`. Other colons are fine.
 - Omit the leading slash. The helper refuses full URLs, `..` paths and GraphQL.
-- `--first-line` needs a filter for every endpoint.
+- `--first-line` keeps only the first line of each endpoint's filtered output. Leave it out when a filter yields several lines, such as `.[].name`. It needs a filter for every endpoint.
 - `--jobs` accepts 1 to 16 and defaults to 8.
 - If `gh` is missing, or every row fails with a login error or HTTP 401, stop and tell the user. Do not ask for a token.
 - `gh auth status` can confirm a login failure. Keep its output private because it can show account details.
@@ -53,7 +53,7 @@ python -I -B scripts/prefetch.py --paginate --jq ".[].key" "licenses?per_page=5"
 
 - Prefer filters without inner double quotes.
 - Put single quotes around filters that contain string literals.
-- In PowerShell 7.2 and earlier, including 5.1, escape inner double quotes as `\"`.
+- Read `$PSVersionTable.PSVersion` first, because the rule for inner double quotes depends on it. In PowerShell 7.2 and earlier, including 5.1, escape them as `\"`.
 
 ```powershell
 python -I -B scripts/prefetch.py --jq '.[] | select(.key == \"mit\") | .name' licenses
@@ -83,17 +83,17 @@ Check `$LASTEXITCODE` in PowerShell or `$?` in bash straight after the command.
 - Exit 2 means the helper rejected the input or could not find `gh`. It sent no requests.
 - Row exit 124 is a row's own exit code, not the command's. It means that row timed out. If its `error` names `--deadline`, retry only the unfinished rows.
 - If a timeout `error` says 90 seconds, narrow that row's query, for example with `state`, `since` or a filter.
-- If the error names a reset time, run the failed rows again after it. Do not retry sooner.
+- If the error names a reset time, run the failed rows again after it and no sooner. If your session cannot wait until then, stop and report the failed rows and the reset time to the user.
 - HTTP 404 can mean a missing item or no access.
 - An oversized response fails with its size in `bytes`. Narrow the filter first. Without `--paginate`, a smaller `per_page` also helps. With `--paginate`, the cap counts all pages together, so raise `--max-bytes` instead.
 - HTML or invalid JSON fails the row. Check for a proxy or a non-JSON endpoint. Text from a `--jq` filter may start like HTML and is kept.
 - A `note` marks empty output, and a `warning` marks replaced bytes. Check both, even when `ok` is true.
 - When you read one pull request, issue or commit, check that its own number or SHA, if the row shows it, matches your endpoint. If you asked by branch or tag name, expect a SHA that is not in your endpoint.
-- If a read still fails, report the endpoint and error. Do not substitute local data.
+- Retry a row once when its error has no rule above, such as HTTP 502. If it fails again, report the endpoint and error. Do not substitute local data.
 
 ## Before calling anything missing
 
 - Say where you looked.
 - Open every relevant folder and read every page of a listing to the end (`--paginate`). The item may be in the part not yet read.
 - When the task names one repository, look there, report "not in that repository" and leave a wider search to the user. When it names none, widen the search to the owner's other repositories (`search/code?q=TERM+user%3AOWNER` through the helper), because what one checkout lacks can be live in another.
-- Read across all branches, not only main, because unmerged work often sits on draft branches.
+- Read across all branches, not only main, because unmerged work often sits on draft branches, and `search/code` covers only the default branch. List them with `--paginate --jq ".[].name" "repos/OWNER/REPO/branches?per_page=100"`, then read the path on each one with `repos/OWNER/REPO/contents/PATH?ref=BRANCH`, all in one batch. Name the branches you read in the report, and any you left unread.

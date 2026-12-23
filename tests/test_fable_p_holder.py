@@ -274,11 +274,12 @@ class ServerTests(unittest.TestCase):
 
     def test_a_fixed_port_can_be_used_again_at_once(self):
         """keep starts the holder again within seconds, while Windows still remembers the old connections."""
-        with socket.socket() as free:
-            free.bind(("127.0.0.1", 0))
-            port = free.getsockname()[1]
+        port = 0                                                # the first holder picks it, so no one else can take it before
         for _ in range(2):
             server = holder.listen(port)
+            self.addCleanup(server.server_close)
+            self.assertIn(port, (0, server.server_address[1]))
+            port = server.server_address[1]
             with socket.create_connection(("127.0.0.1", port)) as client:
                 server.socket.accept()[0].close()                # the server's side closes first, as after an answer
                 client.recv(1)
@@ -301,12 +302,30 @@ class ServerTests(unittest.TestCase):
 
     def test_a_stop_waits_for_a_write_and_then_allows_no_other(self):
         """F147"""
-        order = []
-        self.h.saver.close = lambda: order.append("closed")
+        order, lock, reached = [], self.h.lock, threading.Event()
+
+        class Watched:
+            """The holder's lock; says when the stop asks for it."""
+            def acquire(self, *args, **kw):
+                if threading.current_thread() is server:
+                    reached.set()
+                return lock.acquire(*args, **kw)
+
+            def __enter__(self):
+                return lock.__enter__()
+
+            def __exit__(self, *exc):
+                return lock.__exit__(*exc)
+
+            def __getattr__(self, name):
+                return getattr(lock, name)
+        self.h.saver.close = lambda: order.append("closed") or reached.set()
         self.start()
-        with self.h.lock:                                       # a re-index is writing to the SSD copy
+        server, self.h.lock = self.thread, Watched()
+        with lock:                                              # a re-index is writing to the SSD copy
             self.post("/stop")
-            time.sleep(1.5)                                     # serve_forever looks for a stop twice a second
+            self.assertTrue(reached.wait(30), "the stop reached neither the lock nor the close")
+            time.sleep(0.05)                                    # a close that did not wait for the lock would land here
             order.append("written")
         self.thread.join(10)
         self.assertEqual(order, ["written", "closed"])
@@ -332,17 +351,21 @@ class ServerTests(unittest.TestCase):
     def test_no_notice_is_written_after_a_force_shut(self):
         """F146: the notice a /refresh was writing came back between its removal and the exit."""
         self.start()
-        writing, go, seen = threading.Event(), threading.Event(), []
+        writing, go, wrote, exiting, seen = threading.Event(), threading.Event(), threading.Event(), threading.Event(), []
         real = holder.replace_file
 
         def slow(*a):
             writing.set()
             go.wait(5)
-            real(*a)
+            try:
+                real(*a)
+            finally:
+                wrote.set()
 
         def leave(code):
+            exiting.set()
             go.wait(5)
-            time.sleep(0.5)                                      # stands for the moment before the process is gone
+            wrote.wait(5)                                        # however slow the disk: the write this exit raced is over
             seen.append((code, self.live.exists()))
             threading.Event().wait()                             # the real one does not return
         self.h.refresh = lambda **k: {}
@@ -351,7 +374,13 @@ class ServerTests(unittest.TestCase):
             asked.start()
             self.assertTrue(writing.wait(5))
             self.h.stalled = lambda *a: (1, 1)
-            time.sleep(1.5)
+            end = time.monotonic() + 10
+            while "card stalled" not in self.out.getvalue() and time.monotonic() < end:
+                time.sleep(0.01)
+            self.assertIn("card stalled", self.out.getvalue())
+            # The force shut has begun. One that does not wait for the write is at its exit well within this second,
+            # so the write lands after the removal. The holder itself waits two seconds, so not for the exit here.
+            exiting.wait(1)
             go.set()
             end = time.monotonic() + 10
             while not seen and time.monotonic() < end:

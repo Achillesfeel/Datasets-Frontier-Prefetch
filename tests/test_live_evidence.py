@@ -19,7 +19,8 @@ class Evidence(unittest.TestCase):
     def test_confirm_uses_disk_when_metadata_is_preserved(self):
         with tempfile.TemporaryDirectory() as folder:
             h = holder.Held.__new__(holder.Held)
-            h.root = Path(folder)
+            h.root = Path(folder) / "proj"
+            h.root.mkdir()
             file = h.root / "units.py"
             file.write_text("limit = 10\n", encoding="utf8")
             stamp = file.stat()
@@ -28,6 +29,8 @@ class Evidence(unittest.TestCase):
             os.utime(file, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
             self.assertTrue(h.confirm(file.name, 1, "limit = 20")["on_that_exact_line"])
             self.assertFalse(h.confirm(file.name, 1, "limit = 10")["confirmed"])
+            # The same line sits just outside the root, so only the root guard keeps this unconfirmed.
+            (Path(folder) / "units.py").write_text("limit = 20\n", encoding="utf8")
             self.assertFalse(h.confirm("../units.py", 1, "limit = 20")["confirmed"])
 
 

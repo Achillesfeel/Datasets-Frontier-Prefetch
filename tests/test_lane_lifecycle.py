@@ -57,11 +57,16 @@ class Handoff(unittest.TestCase):
         marker = folder / "index/LIVE.json"
         marker.parent.mkdir(parents=True)
         marker.write_text(json.dumps({"root": str(project)}), encoding="utf-8")
+        release = self.path / "release"
+        # The stand-in holds the log until it is released, then for 0.2 s more: a wait that returns at once is seen.
+        script = "import os, sys, time\nwhile not os.path.exists(sys.argv[1]):\n    time.sleep(0.02)\ntime.sleep(0.2)"
         with (folder / "holder.log").open("a") as log:
-            proc = subprocess.Popen(
-                [sys.executable, "-I", "-B", "-c", "import time; time.sleep(0.45)"],
-                stdout=log, stderr=log,
-            )
+            proc = subprocess.Popen([sys.executable, "-I", "-B", "-c", script, str(release)], stdout=log, stderr=log)
+        real = lane.wait_for_keeper
+
+        def waited(*args, **kw):                        # released only once close waits: it ends because close waited
+            release.touch()
+            return real(*args, **kw)
         try:
             lane.write_lane(folder, {"root": str(project), "state": "open", "opened": "now", "held": True,
                                      "holder_pid": proc.pid})
@@ -72,13 +77,15 @@ class Handoff(unittest.TestCase):
                 return {}
             empty = {"added": [], "changed": [], "deleted": [],
                      "counts": {"added": 0, "changed": 0, "deleted": 0}}
-            with patch.object(lane, "ask_holder", side_effect=answer), patch.object(lane, "changes", return_value=empty):
+            with patch.object(lane, "ask_holder", side_effect=answer), patch.object(lane, "changes", return_value=empty), \
+                    patch.object(lane, "wait_for_keeper", waited):
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(lane.main(["close", str(folder)]), 0)
             self.assertIsNotNone(proc.poll())
             (folder / "holder.log").unlink()
         finally:
-            proc.wait(timeout=3)
+            release.touch()
+            proc.wait(timeout=10)
 
 
 if __name__ == "__main__":

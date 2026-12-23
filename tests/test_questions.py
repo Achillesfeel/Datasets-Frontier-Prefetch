@@ -43,13 +43,21 @@ class Questions(unittest.TestCase):
         self.assertIn("b.py",(self.args.job/"in/batch-0001.md").read_text())
 
     def test_bad_number_or_cross_question_or_duplicate_id(self):
-        for rows in ([self.first|dict(quote="limit = 30"),self.next],
-                     [self.first,self.first|dict(id=2)], [self.first,self.first], [self.first]):
-            self.answer.write_text(json.dumps(rows))
-            self.assertEqual(q.check(self.args)[1],1)
+        shown, ids = "quote not shown in packet", "missing, duplicate or unexpected id"
+        # The duplicate case answers every id, so only the repeat is wrong; the last case shows a missing id alone.
+        for name, rows, expected in (
+                ("bad number", [self.first|dict(quote="limit = 30"),self.next], [("invalid",shown),("needs_context",None)]),
+                ("cross question", [self.first,self.first|dict(id=2)], [("quote_checked",None),("invalid",shown)]),
+                ("duplicate id", [self.first,self.first,self.next], [("invalid",ids)]*2),
+                ("missing id", [self.first], [("invalid",ids)]*2)):
+            with self.subTest(name):
+                self.answer.write_text(json.dumps(rows))
+                result, code = q.check(self.args)
+                self.assertEqual(code,1)
+                self.assertEqual([(r["status"],r.get("reason")) for r in result["results"]],expected)
 
     def test_failed_rerun_does_not_inherit_a_previous_success(self):
-        for states, expected in [([True,False],1),([False,True],0),([True,True],1)]:
+        for states, expected in [([True,False],1),([False,True],0)]:    # two successes: its own test, in the review file
             rows = [json.dumps({"answer":self.answer.name,"ok":ok}) for ok in states]
             (self.answer.parent/"results.jsonl").write_text("\n".join(rows))
             self.assertEqual(q.check(self.args)[1],expected)

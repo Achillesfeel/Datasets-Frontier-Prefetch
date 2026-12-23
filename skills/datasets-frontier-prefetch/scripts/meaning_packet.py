@@ -38,6 +38,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import threading
 import time
@@ -57,12 +58,16 @@ BATCHES = {"low": 8, "middle": 16, "upper": 32}
 DATA = frozenset((".log", ".out", ".err", ".json", ".jsonl", ".csv", ".tsv", ".lock"))
 CODE = frozenset(folder_packet.TEXT) - DATA
 MODEL_ENV = "PREFETCH_MODEL_DIR"
-DEFAULT_MODEL = Path.home() / ".cache" / "prefetch" / "bge-small-en-v1.5"
+try:
+    HOME_CACHE = Path.home() / ".cache" / "prefetch"
+except (RuntimeError, KeyError):          # no home folder (KeyError before Python 3.10; a service, a container user): no default model, and the import still works
+    HOME_CACHE = None
+DEFAULT_MODEL = HOME_CACHE / "bge-small-en-v1.5" if HOME_CACHE else None
 # With no --model-dir and no PREFETCH_MODEL_DIR, every default model found in these places is used and the
 # rankings merged:
 # the small model plus the code model found the most (47 of 54 bugs, against 41 and 38 alone).
 MODEL_PLACES_ENV = "PREFETCH_MODEL_PLACES"   # more folders to look in, joined as PATH is (; on Windows, : elsewhere)
-MODEL_PLACES = (Path.home() / ".cache" / "prefetch",) + tuple(
+MODEL_PLACES = ((HOME_CACHE,) if HOME_CACHE else ()) + tuple(
     Path(os.path.expanduser(p)) for p in os.environ.get(MODEL_PLACES_ENV, "").split(os.pathsep) if p.strip())
 DEFAULT_MODELS = ((("bge-small-en-v1.5", "bge-small"), "cls"), (("jina-embeddings-v2-base-code", "jina-code"), "mean"))
 BUCKETS = (64, 128, 256, 512)             # a chunk is padded only to the next of these, not always to 512
@@ -90,6 +95,16 @@ def identities(paths):
     return out
 
 
+def read_text_file(path):
+    """A file's bytes, or None when it is now a link or longer than MAX_FILE_BYTES: the scan's checks may be out of date."""
+    if stat.S_ISLNK(os.lstat(path).st_mode):
+        return None
+    # O_NOFOLLOW, where there is one, also refuses a link put there after the check above.
+    with open(os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)), "rb") as fh:
+        data = fh.read(MAX_FILE_BYTES + 1)
+    return None if len(data) > MAX_FILE_BYTES else data
+
+
 def chunks(root, code_first=False, skip=(), skip_files=()):
     """Pieces of every code and prose file in the project: (relative path, first line, last line, text). The files in
     skip, as relative paths, and packets this script wrote are left out. So are the files in skip_files, as paths:
@@ -107,9 +122,12 @@ def chunks(root, code_first=False, skip=(), skip_files=()):
                 st = os.stat(Path(root) / rel)
                 if (st.st_dev, st.st_ino) in same:
                     continue
-            text = code_packet.decode((Path(root) / rel).read_bytes())[0]
+            data = read_text_file(Path(root) / rel)
         except OSError:
             continue
+        if data is None:
+            continue
+        text = code_packet.decode(data)[0]
         if text.startswith(MARKER):
             continue
         out.extend((rel, a, b, body) for a, b, body, _ in file_chunks(text))
@@ -369,7 +387,10 @@ def fuse(*orders, k=60, count=0):
 # ---- meaning (optional: numpy, onnxruntime, tokenizers and a model folder) -------------------------------------
 
 def model_dir(given=None):
-    d = Path(os.path.expanduser(given or os.environ.get(MODEL_ENV) or DEFAULT_MODEL))
+    d = given or os.environ.get(MODEL_ENV) or DEFAULT_MODEL
+    if d is None:                             # no home folder: the default is named for the message and never looked in
+        return Path("~", ".cache", "prefetch", "bge-small-en-v1.5"), None
+    d = Path(os.path.expanduser(d))
     onnx = next((p for p in (d / "onnx" / "model.onnx", d / "model.onnx") if p.is_file()), None)
     return (d, onnx) if onnx and (d / "tokenizer.json").is_file() else (d, None)
 
@@ -488,7 +509,8 @@ class Embedder:
         counts by size and modification time."""
         parts = [self.pool, self.device, self.batch, self.runtime, MAX_TOKENS, BUCKETS]
         for path in sorted({self.folder / "tokenizer.json", *self.onnx.parent.iterdir()}):
-            if not path.is_file() or path.name == CHOICE_FILE or path.name == ".DS_Store" or path.name.startswith("._"):
+            if (not path.is_file() or path.name == CHOICE_FILE or path.name == ".DS_Store" or path.name.startswith("._")
+                    or re.search(r"\.[0-9]+(\.[0-9a-f]+)?\.tmp$", path.name)):   # a file another run is still writing
                 continue
             digest = hashlib.sha256()             # of every file: an ONNX model may keep its weights in a file of any name
             try:
@@ -497,7 +519,11 @@ class Embedder:
                         digest.update(block)
                 parts.append((path.name, digest.hexdigest()))
             except OSError:                       # a file beside the model that this user cannot open must not lose the model
-                parts.append((path.name, path.stat().st_size, path.stat().st_mtime_ns))
+                try:
+                    st = path.stat()
+                except FileNotFoundError:         # another run removed it since it was listed
+                    continue
+                parts.append((path.name, st.st_size, st.st_mtime_ns))
         return repr(parts)
 
 
@@ -619,7 +645,7 @@ def choice_files(given):
     name = hashlib.blake2b(os.path.abspath(d).encode("utf-8", "surrogatepass"), digest_size=10).hexdigest()
     try:
         return d / CHOICE_FILE, Path.home() / ".cache" / "prefetch" / "devices" / f"{name}-{CHOICE_FILE}"
-    except RuntimeError:                      # no home folder: beside the model or nowhere
+    except (RuntimeError, KeyError):          # no home folder: beside the model or nowhere
         return (d / CHOICE_FILE,)
 
 
@@ -709,8 +735,8 @@ def write_packets(first, text, selected, count, max_bytes, wide_bytes):
         try:
             for tmp, path in reversed(ready):     # the main packet last, so a failed row leaves no new one
                 old = path.read_bytes() if path.exists() else None
+                done.append((tmp, path, old))     # first: an interrupt just after the replacement is put back too
                 replace_file(tmp, path)
-                done.append((tmp, path, old))
         except BaseException:                     # nor a new wide packet beside the old main one: put those back
             for tmp, path, old in done:
                 with contextlib.suppress(OSError):
@@ -1006,12 +1032,12 @@ def packet_name(report):
 
 def add_reports(reports, folder):
     """Add the folder's reports to the list. Returns why the folder could not be listed, or an empty string."""
-    reports += sorted(p for p in folder.glob("*.md") if not p.name.startswith("._"))
+    reports += sorted(p for p in folder.glob("*.md") if not p.name.startswith("._") and not os.path.isdir(p))
     # Outside Windows glob passes over .MD. Add those whose name is still free, so none makes the run be refused.
     taken = {packet_name(p) for p in reports}
     try:
         others = sorted(p for p in folder.iterdir()
-                        if p.suffix.lower() == ".md" and not p.name.startswith("._") and p.is_file())
+                        if p.suffix.lower() == ".md" and not p.name.startswith("._") and not os.path.isdir(p))
     except OSError as exc:                    # glob hides this
         return f"cannot list --reports-dir: {exc}"
     for p in others:
@@ -1030,7 +1056,7 @@ def main(argv=None):
     ap.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES, help=f"A packet's size limit (default {DEFAULT_MAX_BYTES:,}).")
     ap.add_argument("--wide-bytes", type=int, default=0, help="Also write a larger packet per report in <out-dir>/wide, for a second pass.")
     ap.add_argument("--model-dir", action="append", help=f"An embedding model's folder (default: ${MODEL_ENV}, else bge-small and jina code, each when found "
-                    f"in {' or '.join(str(p) for p in MODEL_PLACES)}). "
+                    f"in {' or '.join(str(p) for p in MODEL_PLACES) or '$' + MODEL_PLACES_ENV}). "
                     "Repeat it to merge the rankings of several models; add @mean to a folder whose model needs mean pooling.")
     ap.add_argument("--device", default="auto", help="auto (time each device and use the fastest), cpu, cuda, or dml:N.")
     ap.add_argument("--batch", default=str(DEFAULT_BATCH), help="Chunks of 512 tokens embedded at once: a number, or low, middle or upper (8, 16, 32). "
@@ -1047,6 +1073,8 @@ def main(argv=None):
     if a.live_index and a.probe:
         ap.error("--probe measures devices locally. Use bridge.py status for a live holder.")
     models = [(m[:-5], "mean") if m.endswith("@mean") else (m, "cls") for m in a.model_dir] if a.model_dir else default_models()
+    if a.model_dir and not all(d.strip() for d, _ in models):     # it would silently be the default model
+        ap.error("--model-dir is empty, perhaps from an unset variable; name a model's folder")
     if a.probe:
         use = will_use(models)
         print(json.dumps([probe(d, pool, use) for d, pool in models] if len(models) > 1 else probe(*models[0], use), indent=1))
@@ -1113,6 +1141,8 @@ def main(argv=None):
     if lacked:
         notes.insert(0, ("keywords only; meaning ranking needs: " if not embedders else "a model was left out; it needs: ")
                      + ", ".join(dict.fromkeys(x for one in lacked for x in one)))
+    elif notes and not embedders:             # every model had its parts and none loaded
+        notes.insert(0, "keywords only")
     note = "; ".join(notes)
     rows = build_all(Path(a.root), reports, Path(a.out_dir), a.max_bytes, a.wide_bytes, embedders, note, a.code_first,
                      VectorCache(a.vector_cache) if a.vector_cache is not None else None)

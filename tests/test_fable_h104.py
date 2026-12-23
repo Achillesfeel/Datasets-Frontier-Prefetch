@@ -25,15 +25,20 @@ def test_h104_startup_stop_and_meter_clock(tmp_path, monkeypatch, capsys):
     out.mkdir()
     (root / "a.py").write_text("x = 1\n", encoding="utf-8")
     now, stop_during = [1000.0], [None]
+    wall = [int(time.time()) * 10 ** 9]       # whole seconds, so the STOP file's time is kept exactly
+
+    def wall_ns():            # the wall clock follows the faked steps, and every look at it is 1 ms later than the last
+        wall[0] += 10 ** 6
+        return wall[0] + int(now[0] - 1000) * 10 ** 9
 
     def write_stop(age):
         (out / "STOP").write_text("", encoding="utf-8")
-        os.utime(out / "STOP", (time.time() + age,) * 2)
+        os.utime(out / "STOP", ns=(wall_ns() + age * 10 ** 9,) * 2)
 
     def step(name, seconds, result=None):
         now[0] += seconds
         if stop_during[0] == name:
-            write_stop(5)
+            write_stop(0)     # dated now: after the process started, before the reader does
         return result
 
     class Done(dict):
@@ -62,6 +67,8 @@ def test_h104_startup_stop_and_meter_clock(tmp_path, monkeypatch, capsys):
     monkeypatch.setitem(sys.modules, "meaning_packet", Packet())
     monkeypatch.setitem(sys.modules, "save", SimpleNamespace(Saver=Saver))
     monkeypatch.setattr(time, "perf_counter", lambda: now[0])
+    monkeypatch.setattr(time, "time_ns", wall_ns)
+    monkeypatch.setattr(time, "time", lambda: wall_ns() / 1e9)
     monkeypatch.setattr(sys, "argv", ["index.py", "build", str(root), str(out), "--model", "m", "--meter", "0"])
     for moment, why in (("import", "stopped by the STOP file"), ("saver", "stopped by the STOP file"), (None, "finished")):
         (out / "STOP").unlink(missing_ok=True)

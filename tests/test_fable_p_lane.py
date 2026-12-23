@@ -32,9 +32,13 @@ def sleeper(seconds=60):
     return subprocess.Popen([sys.executable, "-I", "-c", f"import time; time.sleep({seconds})"], stdin=subprocess.DEVNULL)
 
 
+ENDED = []                                            # kept to the end of the run: see ended_pid
+
+
 def ended_pid():
     proc = sleeper(0)
     proc.wait()
+    ENDED.append(proc)                                # Windows gives an id out again once the last handle on it closes
     return proc.pid
 
 
@@ -331,16 +335,32 @@ class Check(Base):                                    # F174 to F178, F167
     def test_the_holder_is_asked_several_at_once_and_the_order_stays(self):
         self.note.parent.mkdir()
         self.note.write_text("{}", encoding="utf-8")
-        together, stdout = threading.Barrier(2, timeout=10), sys.stdout
+        turn, first_in, second_in, first_out = threading.Lock(), threading.Event(), threading.Event(), threading.Event()
+        calls, waits = [], []
 
         def answer(_lane, _path, body):
-            with contextlib.redirect_stdout(io.StringIO()):
-                together.wait()                       # passes only when two calls overlap
+            with turn:
+                calls.append(body["line"])
+                mine = len(calls)
+            # The first two calls swap stdout as the bridge's own redirects do, and leave in the order they came.
+            # That order leaves stdout on the first one's buffer: only the tool's outer redirect puts it back.
+            if mine == 1:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    first_in.set()
+                    waits.append(second_in.wait(10))  # passes only when two calls overlap
+                first_out.set()
+            elif mine == 2:
+                waits.append(first_in.wait(10))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    second_in.set()
+                    waits.append(first_out.wait(10))
             return {"confirmed": body["line"] % 2 == 0, "found": True, "on_that_exact_line": False, "note": str(body["line"])}
-        with patch.object(lane, "ask_holder", answer):
-            _, out = run("check", self.lane, self.findings(*(f"a.py\t{n}\tq" for n in range(1, 41))))
-        self.assertEqual([r["note"] for r in out["results"]], [str(n) for n in range(1, 41)])
-        self.assertIs(sys.stdout, stdout)
+        with patch.object(lane, "ask_holder", answer), contextlib.redirect_stdout(io.StringIO()) as mine:
+            lane.main(["check", str(self.lane), str(self.findings(*(f"a.py\t{n}\tq" for n in range(1, 41))))])
+            left = sys.stdout                         # read here: leaving this redirect would put stdout back whatever the tool did
+        self.assertEqual(waits, [True, True, True])
+        self.assertIs(left, mine)
+        self.assertEqual([r["note"] for r in json.loads(mine.getvalue())["results"]], [str(n) for n in range(1, 41)])
 
 
 class FakeKernel:

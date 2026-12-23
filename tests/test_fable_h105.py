@@ -27,6 +27,7 @@ class FakeSaver:
     def __init__(self, out, model, max_tokens):
         FakeSaver.last = self
         self.done, self.known, self.pending, self.seconds, self.added = {"locked.py": (1, 1)}, set(), set(), 0.0, []
+        self.removed = []
         self.manifest = {"files": 1, "vectors": 0, "shards": []}
 
     def add(self, hashes, vectors, texts):
@@ -36,7 +37,7 @@ class FakeSaver:
         self.added.append(record["p"])
 
     def remove_files(self, rels):
-        pass
+        self.removed.extend(rels)
 
     def close(self):
         pass
@@ -70,6 +71,7 @@ def test_h105_unreadable_file_is_reported(tmp_path, monkeypatch, capsys):
     index.build(a)
     got = capsys.readouterr()
     assert FakeSaver.last.added == ["ok.py"]
+    assert "locked.py" not in FakeSaver.last.removed, "a file that is only locked lost its old record"
     assert "could not read locked.py" in got.err
     assert "could not read 1 files" in got.out.strip().splitlines()[-1]
 

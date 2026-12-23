@@ -38,14 +38,17 @@ def score(directory, root):
     found = 0
     for i, (_, filename, match) in enumerate(CASES):
         rel = "skills/prefetch/scripts/" + filename  # Pinned historical input, not the installed skill.
-        lines = (root / rel).read_text(encoding="utf-8").splitlines()
+        # As the packet tools number lines: split at LF only, a trailing CR dropped. splitlines() breaks at more.
+        lines = [x.rstrip("\r") for x in (root / rel).read_bytes().decode("utf-8").split("\n")]
         target = [(n, line) for n, line in enumerate(lines, 1) if match in line]
         if len(target) != 1:
             raise ValueError(f"Expected one reference in {rel}. Check the pinned input revision.")
         n, line = target[0]
-        body = (directory / f"q{i:02d}.md").read_text(encoding="utf-8")
+        body = (directory / f"q{i:02d}.md").read_bytes().decode("utf-8")
         for section in body.split("\n### ")[1:]:
-            if section.startswith(rel + " lines ") and f"{n:5}  {line}" in section.splitlines():
+            # The packet may be CRLF, or carry the CR of a CRLF source line: compare without it.
+            if section.startswith(rel + " lines ") and f"{n:5}  {line}" in [
+                    x.rstrip("\r") for x in section.split("\n")]:
                 found += 1
                 break
     return found
@@ -70,8 +73,8 @@ def main():
         try:
             if args.model:
                 start = time.perf_counter()
+                opened = True                         # set first: a failed open may have started the holder
                 meta = command("lane.py", "open", root, lane, "--model", args.model.resolve(), "--every", 60)
-                opened = True
                 result["open_seconds"] = round(time.perf_counter() - start, 3)
                 if not meta["held"]:
                     raise RuntimeError(meta["why_not_held"])
@@ -100,13 +103,19 @@ def main():
             job = base / "job"
             group = command("questions.py", "pack", base / "keyword-0", job, "--size", 4)
             result["reader_packets"] = group["packets"]
-            if group["packets"] != 3:
+            if group["packets"] != -(-len(CASES) // 4):
                 raise RuntimeError("Unexpected number of groups")
         finally:
             if opened:
-                stopped = command("lane.py", "close", lane)
-                result["stopped"] = stopped.get("holder_stopped")
+                try:
+                    stopped = command("lane.py", "close", lane)
+                    result["stopped"] = stopped.get("holder_stopped")
+                except Exception as exc:              # keep the measurements and the first error
+                    result.update(stopped=False, close_error=str(exc))
+                    print(f"lane.py close failed: {exc}", file=sys.stderr)  # the result is not printed if the run failed
         print(json.dumps(result, indent=2))
+        if "close_error" in result:
+            sys.exit(1)                               # as before: a failed close is a failed run
 
 
 if __name__ == "__main__":

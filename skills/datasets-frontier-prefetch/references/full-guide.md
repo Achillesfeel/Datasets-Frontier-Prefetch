@@ -11,8 +11,7 @@ Start with the [short guide](../SKILL.md). From this skill folder use `python -I
 
 ## Script first
 
-- Count and check by script first. It costs no model reading and is often the answer.
-- Do mechanical work before models. Count and hash first, then give model readers only what is left.
+- Count, hash and check by script before any model reads. It costs no model reading and is often the answer. Give model readers only what is left.
 - Write one script that does the whole read, then look at the result once. Many small tool calls each pay for the whole context again.
 - Avoid any search likely to run past two minutes. Whole-drive scans ran too long, and the index from `count.py` replaced them.
 - Extend an index already built rather than starting again. A second single-thread hash of 18 GB repeated `count.py`'s work.
@@ -54,9 +53,7 @@ A folder packet answers "what is this and what matters in it".
 python -I -B "scripts/folder_packet.py" --out-dir packets "<folder 1>" "<folder 2>"
 ```
 
-Open `packets/<folder name>.md`. The default 300,000-byte packet lists a two-level tree and file types. It includes up to 2,500 bytes from each eligible text file until the packet fills. Check the headings and last line for clipped or omitted files.
-
-When this chat will read the packet itself, pass `--max-bytes 60000`. A chat carries what it reads on every later call.
+When this chat will read the packet itself, add `--max-bytes 60000` to the command above before you run it, because a chat carries what it reads on every later call. Then open `packets/<folder name>.md`. The default 300,000-byte packet lists a two-level tree and file types. It includes up to 2,500 bytes from each eligible text file until the packet fills. Check the headings and last line for clipped or omitted files.
 
 When you give a folder packet to [another AI reader](#ask-a-reader), add this line to its prompt file:
 
@@ -66,19 +63,19 @@ When you give a folder packet to [another AI reader](#ask-a-reader), add this li
 
 Prefetch launches no reader. The chat that launches the readers runs these scripts. The readers get the packet in their prompt and need neither this skill nor a tool.
 
-If the task needs judgement, use `run_oneshot.py` from [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents). Use `--plan` first, with the approved model and per-reader budget. Launch a reader only after that.
+If the task needs judgement, use `run_oneshot.py` from [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents). Ask the user for the model and the per-reader budget, then run `--plan` with both and show the user the plan. Launch a reader only after the user approves that plan. If Bare Agents is not installed, stop and ask the user.
 
 - For a single packet, pass `--packet` and `--prompt-file`.
-- For a group of questions, leave out `--contract`, because the reader returns an array.
+- For a group of questions, leave out `--contract`, because the reader returns an array. For a single packet, check `run_oneshot.py --help` for whether `--contract` applies.
 
-When the answers come back, check the quotes with Prefetch's own `questions.py`. Run `python -I -B scripts/questions.py --help` from this skill folder to see its arguments. A matching quote does not prove the interpretation.
+When the answers come back, check the quotes with Prefetch's own `questions.py`. Run `python -I -B scripts/questions.py --help` from this skill folder to see its arguments. Drop any answer whose quote does not match and tell the user which ones. Launch a reader again only with the user's approval. A matching quote does not prove the interpretation.
 
 ## Keep a live project
 
 1. Run `lane.py open`. It starts a local holder process that keeps an embedding index in RAM until `lane.py close`. It needs no approval, because the RAM and GPU it uses are on this computer. Choose a lane directory inside the private folder described in [Safety](#safety), and tell the user where it is. If the tree already has an open lane, share that one. Continue only when `lane.py status` shows `held` true and `live` true. With `held` false the lane has a count only.
 2. Ask `meaning_packet.py` for both widths or query `bridge.py` for a known line.
-3. Run `lane.py changed` and `lane.py check` before using a finding. A current holder re-reads the file for confirmation. Search and change lists still depend on size and modified time.
-4. Close only the lane you own. Inspect its closing page.
+3. Run `lane.py changed` and `lane.py check` before using a finding. A current holder re-reads the file for confirmation. Search and change lists still depend on size and modified time. Use a finding only when `check` marks it `CONFIRMED` and `changed` does not list its file. Otherwise open that file and confirm the finding there first.
+4. When the work that needed the lane is finished, run `lane.py close` on the lane you opened and on no other, unless the user asked to keep it open. Continue only when the output shows `state` `closed`. With an `error` the lane is still open, so show the user that output. Read the closing page and report the added, changed and deleted files you did not expect.
 
 See [live directory](live-directory.md) for the lower-level `count.py`, `index.py`, `holder.py` and `bridge.py` commands.
 

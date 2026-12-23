@@ -58,6 +58,11 @@ class FakeGh:
         return code, json.loads(out.getvalue())
 
 
+def stopped_clock():
+    """Sleeps are faked, so with the clock held still a wait is an exact number and a stalled PC cannot change it."""
+    return patch("time.monotonic", lambda: 1000.0)
+
+
 class RateLimitTests(unittest.TestCase):
     def test_reset_past_the_deadline_stops_at_once_and_names_the_time(self):
         gh = FakeGh(spent={"core": 2400})
@@ -79,20 +84,23 @@ class RateLimitTests(unittest.TestCase):
 
     def test_reset_inside_the_deadline_is_waited_for_once(self):
         gh = FakeGh(failures=1, spent={"core": 30})
-        code, rows = gh.cli("user")
-        self.assertEqual((code, rows[0]["data"], len(gh.reads), len(gh.sleeps)), (0, {"ok": 1}, 2, 1))
-        self.assertTrue(29 < gh.sleeps[0] <= 32, gh.sleeps)
+        with stopped_clock():
+            code, rows = gh.cli("user")
+        self.assertEqual((code, rows[0]["data"], len(gh.reads)), (0, {"ok": 1}, 2))
+        self.assertEqual(gh.sleeps, [31])  # the 30 seconds and one more, as both times are whole seconds
 
     def test_a_longer_deadline_allows_a_wait_over_a_minute(self):
         gh = FakeGh(failures=1, spent={"core": 300})
-        self.assertEqual(gh.cli("--deadline", "600", "user")[0], 0)
-        self.assertTrue(299 < gh.sleeps[0] <= 302, gh.sleeps)
+        with stopped_clock():
+            self.assertEqual(gh.cli("--deadline", "600", "user")[0], 0)
+        self.assertEqual(gh.sleeps, [301])
 
     def test_the_wait_uses_githubs_clock(self):
         for skew in (-3600, 3600):
             gh = FakeGh(failures=1, spent={"core": 30}, skew=skew)
-            self.assertEqual(gh.cli("user")[0], 0)
-            self.assertTrue(29 < gh.sleeps[0] <= 32, gh.sleeps)
+            with stopped_clock():
+                self.assertEqual(gh.cli("user")[0], 0)
+            self.assertEqual(gh.sleeps, [31])
 
     def test_a_spent_search_limit_does_not_stop_other_reads(self):
         gh = FakeGh(failures=1, spent={"search": 2400})
@@ -146,9 +154,9 @@ class RateLimitTests(unittest.TestCase):
 
     def test_secondary_limit_waits_a_minute_once_without_a_lookup(self):
         gh = FakeGh(SECONDARY, failures=1)
-        self.assertEqual(gh.cli("user")[0], 0)
-        self.assertEqual((len(gh.reads), gh.lookups, len(gh.sleeps)), (2, 0, 1))
-        self.assertTrue(59 < gh.sleeps[0] <= 60, gh.sleeps)
+        with stopped_clock():
+            self.assertEqual(gh.cli("user")[0], 0)
+        self.assertEqual((len(gh.reads), gh.lookups, gh.sleeps), (2, 0, [60]))
         gh = FakeGh(SECONDARY)
         code, rows = gh.cli("user")
         self.assertEqual((code, len(gh.reads), len(gh.sleeps)), (1, 2, 1))

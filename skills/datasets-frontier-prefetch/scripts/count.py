@@ -96,12 +96,35 @@ def bind_root(root, index, legacy_names=COUNT_TABLES, *, create=True):
                 if marker.read_bytes() != digest:
                     raise ValueError("index belongs to another root (different folder) or its marker is invalid; use a new index") from None
             except (OSError, NotImplementedError):
-                with marker.open("xb") as fh:      # a file system without hard links: write as before
-                    fh.write(digest)
+                try:
+                    fh = marker.open("xb")         # a file system without hard links: write as before
+                except FileExistsError:            # the same race as above
+                    if marker.read_bytes() != digest:
+                        raise ValueError("index belongs to another root (different folder) or its marker is invalid; use a new index") from None
+                else:
+                    try:
+                        with fh:
+                            fh.write(digest)
+                    except BaseException:          # a full disk: an empty or part marker would refuse every later build
+                        with contextlib.suppress(OSError):
+                            marker.unlink()
+                        raise
         finally:
             with contextlib.suppress(OSError):
                 temp.unlink()
     return root
+
+
+def replace_file(tmp, dest, tries=20, pause=0.05):
+    """os.replace, tried again for about a second as holder.py does: on Windows a scanner or reader holding dest open
+    makes it fail for a moment."""
+    for n in range(tries):
+        try:
+            return os.replace(tmp, dest)
+        except PermissionError:
+            if os.name != "nt" or n == tries - 1:  # elsewhere a refusal is permanent: no wait
+                raise
+            time.sleep(pause)
 
 
 @contextlib.contextmanager
@@ -150,10 +173,11 @@ def online_only(info, path=""):
     return bool(getattr(info, "st_flags", 0) & SF_DATALESS or getattr(info, "st_file_attributes", 0) & CLOUD_ATTRIBUTES)
 
 
-def walk(root, *, skipped=None, prune=None, away=None):
+def walk(root, *, skipped=None, prune=None, away=None, unread=None):
     """Every file under root: (relative path, size, modified time, secret?). Opens nothing, follows no link.
     A folder whose name is in prune (exact match) is not entered; without prune every folder is walked.
-    The paths of online-only files are added to away. Linux system folders are entered only when one is root itself."""
+    The paths of online-only files are added to away, and those of folders and entries that are there but cannot be
+    read to unread ("" is root). Linux system folders are entered only when one is root itself."""
     out, secret_dirs = [], code_packet.SECRET_FOLDERS
     stack = [("", any(p.lower() in secret_dirs for p in Path(os.path.realpath(root)).parts))]
     prune = prune or ()
@@ -164,10 +188,14 @@ def walk(root, *, skipped=None, prune=None, away=None):
         rel, hidden = stack.pop()
         try:
             entries = list(os.scandir(os.path.join(root, rel)))
-        except OSError:
+        except OSError as exc:
             skipped["inaccessible"] += 1
+            # Windows says "not found" of a folder it lists but does not open, too: counted as unread, the safe side.
+            if unread is not None and (os.name == "nt" or not isinstance(exc, FileNotFoundError)):
+                unread.add(rel)
             continue
         for e in entries:
+            r = f"{rel}/{e.name}" if rel else e.name
             try:
                 if LINE_BREAK.search(e.name):
                     skipped["line breaks"] += 1
@@ -175,7 +203,6 @@ def walk(root, *, skipped=None, prune=None, away=None):
                 if e.is_symlink() or is_junction(e):
                     skipped["links"] += 1
                     continue
-                r = f"{rel}/{e.name}" if rel else e.name
                 if e.is_dir(follow_symlinks=False):
                     if e.name in prune:
                         continue
@@ -184,12 +211,21 @@ def walk(root, *, skipped=None, prune=None, away=None):
                         continue
                     stack.append((r, hidden or e.name.lower() in secret_dirs))
                 elif e.is_file(follow_symlinks=False):
+                    # On Windows the listing's size and time stay old for a hard link's other name and for a file still
+                    # held open by its writer, so ask the file itself. This reads no content.
+                    # A path Windows lists but does not open by name (too long, or ending in a dot) keeps the listing's,
+                    # and so does an online-only file: one mark of those is in the listing only, and asking could fetch it.
                     st = e.stat(follow_symlinks=False)
+                    if os.name == "nt" and not online_only(st, r):
+                        with contextlib.suppress(OSError):
+                            st = os.stat(e.path, follow_symlinks=False)
                     if away is not None and online_only(st, r):
                         away.add(r)
                     out.append((r, st.st_size, st.st_mtime_ns, hidden or code_packet.looks_secret(e.name)))
-            except OSError:
+            except OSError as exc:
                 skipped["inaccessible"] += 1
+                if unread is not None and not isinstance(exc, FileNotFoundError):
+                    unread.add(r)
                 continue
     return out
 
@@ -197,9 +233,12 @@ def walk(root, *, skipped=None, prune=None, away=None):
 def file_hash(path):
     h = hashlib.blake2b(digest_size=16)
     try:
-        if online_only(os.lstat(path), path):
+        info = os.lstat(path)
+        if online_only(info, path):
             return None                            # sent to the cloud since the walk: never opened, stays pending like an unreadable file
-        with open(path, "rb") as f:
+        if not stat.S_ISREG(info.st_mode):
+            return None                            # a link, pipe or device since the walk: a link leads out of ROOT, a pipe never ends
+        with open(path, "rb", opener=lambda p, flags: os.open(p, flags | getattr(os, "O_NOFOLLOW", 0))) as f:
             while True:
                 b = f.read(BLOCK)
                 if not b:
@@ -250,6 +289,16 @@ def ends_mid_line(path):
         return False
 
 
+def eligible(f):
+    """True for a walk() record that may be hashed: not empty and not secret. build and report must agree on this."""
+    return f[1] > 0 and not f[3]
+
+
+def size_counts(files):
+    """How many eligible files have each size. A file is hashed only when another eligible file shares its size."""
+    return Counter(f[1] for f in files if eligible(f))
+
+
 def build(a):
     root, out = bind_root(a.root, a.index), Path(a.index)
     with only_build(out):                       # the lock first: a build that is refused must not clear the STOP meant for the running one
@@ -269,7 +318,7 @@ def build_tables(a, root, out):
     with open(out / "files.tsv.tmp", "w", encoding="utf-8", newline="\n") as fh:
         for r, s, m, sec in files:
             fh.write(f"{s}\t{m}\t{int(sec)}\t{encode_path(r)}\n")
-    os.replace(out / "files.tsv.tmp", out / "files.tsv")
+    replace_file(out / "files.tsv.tmp", out / "files.tsv")
     hp = out / "hashes.tsv"
     done = read_hashes(hp)
     current = {f[0]: (f[1], f[2]) for f in files}
@@ -279,12 +328,12 @@ def build_tables(a, root, out):
     with open(out / "hashes.tsv.tmp", "w", encoding="utf-8", newline="\n") as fh:
         for r, (s, m, h) in done.items():
             fh.write(f"{s}\t{m}\t{h}\t{encode_path(r)}\n")
-    os.replace(out / "hashes.tsv.tmp", hp)
-    sizes = Counter(f[1] for f in files if f[1] > 0 and not f[3])
-    todo = [f for f in files if f[1] > 0 and not f[3] and sizes[f[1]] > 1 and done.get(f[0], (None, None))[:2] != (f[1], f[2])]
+    replace_file(out / "hashes.tsv.tmp", hp)
+    sizes = size_counts(files)
+    todo = [f for f in files if eligible(f) and sizes[f[1]] > 1 and done.get(f[0], (None, None))[:2] != (f[1], f[2])]
     cloud = [f for f in todo if f[0] in away]      # possible copies, but reading them would download them
     todo = [f for f in todo if f[0] not in away]
-    alone = sum(1 for f in files if f[1] > 0 and not f[3] and sizes[f[1]] == 1)
+    alone = sum(1 for f in files if eligible(f) and sizes[f[1]] == 1)
     reused = sum(sizes.values()) - alone - len(todo) - len(cloud)
     print(f"hash: {alone:,} files have no size match among eligible files | {reused:,} already hashed | to do {len(todo):,} "
           f"({sum(f[1] for f in todo) / 1e9:.2f} GB) | secrets counted, never opened: {sum(1 for f in files if f[3]):,}", flush=True)
@@ -384,15 +433,15 @@ def report(a):
     groups = defaultdict(list)
     for r, s, m, sec in files:
         h = hashes.get(r)
-        if not sec and s > 0 and h and h[:2] == (s, m):
+        if eligible((r, s, m, sec)) and h and h[:2] == (s, m):
             key[r] = h[2]
             groups[h[2]].append(r)
     total = sum(f[1] for f in files)
     dup_files = sum(len(v) - 1 for v in groups.values() if len(v) > 1)
     size_of = {f[0]: f[1] for f in files}
     dup_bytes = sum(size_of[v[0]] * (len(v) - 1) for v in groups.values() if len(v) > 1)
-    sizes = Counter(f[1] for f in files if f[1] > 0 and not f[3])
-    waiting = sum(1 for f in files if f[1] > 0 and not f[3] and sizes[f[1]] > 1 and f[0] not in key)
+    sizes = size_counts(files)
+    waiting = sum(1 for f in files if eligible(f) and sizes[f[1]] > 1 and f[0] not in key)
     print(f"{len(files):,} files, {total / 1e9:.2f} GB | extra copies: {dup_files:,} files, {dup_bytes / 1e9:.2f} GB "
           f"({dup_bytes / max(total, 1):.0%} of the space) | still to hash: {waiting:,}")
     print(f"Unchecked files: {len(files) - len(key):,}. These can include secret names, empty files, "
@@ -422,7 +471,13 @@ def report(a):
     for name, v in sorted(stat.items(), key=lambda kv: -kv[1][1])[:a.top]:
         name = name.encode("utf-8", "backslashreplace").decode("utf-8").replace("\t", "\\t")
         print(f"{fit(name, 46)} {v[0]:>8,} {v[1] / 1e6:>8,.0f} {v[2]:>18,} {v[3] / 1e6:>7,.0f} {v[4]:>19,} {v[5] / 1e6:>7,.0f} {(v[1] - v[3] - v[5]) / 1e6:>16,.0f}")
-    (Path(a.index) / "report.json").write_text(json.dumps({k: v for k, v in stat.items()}), encoding="utf-8")
+    temp = Path(a.index) / f"report.json.{os.getpid()}.tmp"    # a failed or interrupted write must not cut the earlier report
+    try:
+        temp.write_text(json.dumps({k: v for k, v in stat.items()}), encoding="utf-8")
+        replace_file(temp, Path(a.index) / "report.json")
+    finally:
+        with contextlib.suppress(OSError):
+            temp.unlink()
     note = code_packet.size_note(total, len(files))
     if note:
         print(f"\n{note}")
@@ -458,14 +513,38 @@ class Output:
             self.attempt(self.out.flush)
 
 
+def thread_count(text):
+    """--threads: auto, or a whole number of 1 or more. Checked before the walk, which can take minutes."""
+    if text == "auto":
+        return text
+    try:
+        n = int(text)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not auto or a whole number of 1 or more")
+    return n
+
+
+def whole_seconds(text):
+    """--seconds: 0 for no limit, or more. A negative limit would stop the build before its first file."""
+    try:
+        n = int(text)
+    except ValueError:
+        n = -1
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number of 0 or more")
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build")
     b.add_argument("root")
     b.add_argument("index")
-    b.add_argument("--threads", default="auto")
-    b.add_argument("--seconds", type=int, default=0)
+    b.add_argument("--threads", type=thread_count, default="auto")
+    b.add_argument("--seconds", type=whole_seconds, default=0)
     b.add_argument("--meter", type=float, default=15)
     r = sub.add_parser("report")
     r.add_argument("index")

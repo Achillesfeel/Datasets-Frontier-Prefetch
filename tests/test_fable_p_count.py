@@ -1,4 +1,5 @@
 """Offline tests for review findings F109 to F125 in count.py and folder_packet.py. Standard library only."""
+import builtins
 from collections import Counter
 import contextlib
 import io
@@ -117,27 +118,33 @@ class Count(Temp):
             self.assertIn("to do 0", run_count("build", self.root, self.index))
 
     def test_f112_seconds_covers_the_tuning(self):
+        reads = []                                 # a list: several readers can lose a step of a mock's call_count
+
         def slow(path):
             time.sleep(0.01)                       # 2,000 files here take over 7 seconds to tune
+            reads.append(path)
             return "abc"
-        with patch.object(count, "walk", return_value=self.records(2100)), patch.object(count, "file_hash", side_effect=slow) as reads:
+        with patch.object(count, "walk", return_value=self.records(2100)), patch.object(count, "file_hash", side_effect=slow):
             out = run_count("build", self.root, self.index, "--seconds", "1")
         self.assertIn("stopped at 1s", out)
-        self.assertLess(reads.call_count, 500)
-        self.assertEqual(len(count.read_hashes(self.index / "hashes.tsv")), reads.call_count)     # what was read is kept
+        self.assertLess(len(reads), 500)
+        self.assertEqual(len(count.read_hashes(self.index / "hashes.tsv")), len(reads))     # what was read is kept
 
     def test_f113_stop_and_meter_work_inside_a_batch(self):
+        reads = []                                 # a list: two readers can lose a step of a mock's call_count
+
         def slow(path):
             time.sleep(0.02)
             if path.endswith("00040"):
                 (self.index / "STOP").touch()
+            reads.append(path)
             return "abc"
-        with patch.object(count, "walk", return_value=self.records(500)), patch.object(count, "file_hash", side_effect=slow) as reads:
+        with patch.object(count, "walk", return_value=self.records(500)), patch.object(count, "file_hash", side_effect=slow):
             out = run_count("build", self.root, self.index, "--threads", "2", "--meter", "0.1")
         self.assertIn("stopped by the STOP file", out)
-        self.assertLess(reads.call_count, 400)
+        self.assertLess(len(reads), 400)
         self.assertGreaterEqual(out.count("2 readers"), 2)
-        self.assertIn(f"pending hashes: {500 - reads.call_count}", out)
+        self.assertIn(f"pending hashes: {500 - len(reads)}", out)
 
     def test_f116_the_report_does_not_rescan_a_copy_group_for_every_member(self):
         records = [(f"a/b/{i:04}", 9, 1, False) for i in range(300)] + [("a/c/x", 9, 1, False)]
@@ -145,12 +152,21 @@ class Count(Temp):
                 patch.object(count, "file_hash", side_effect=lambda p: "other" if p.endswith("x") else "same"):
             run_count("build", self.root, self.index)
         calls = Counter()
-        sys.setprofile(lambda frame, event, arg: calls.update([frame.f_code.co_name]) if event == "call" else None)
+
+        def probe(frame, event, arg):
+            if event == "call":
+                calls.update([frame.f_code.co_name, "every call"])
+            elif event == "c_call":
+                calls.update(["every call"])
+        sys.setprofile(probe)
         try:
             run_count("report", self.index)
         finally:
             sys.setprofile(None)
         self.assertLessEqual(calls["top"], 2 * len(records))
+        # A rescan under any other name: about 30 calls a file are made now, and one per pair of copies would be 300 more.
+        self.assertGreater(calls["every call"], len(records))
+        self.assertLess(calls["every call"], 100 * len(records))
         self.assertEqual(json.loads((self.index / "report.json").read_bytes()),
                          {"a/b": [300, 2700, 0, 0, 300, 2700], "a/c": [1, 9, 0, 0, 0, 0]})
 
@@ -188,8 +204,13 @@ class Packets(Temp):
 
         def counted(name, real):
             return lambda *a, **kw: calls.update([name]) or real(*a, **kw)
-        with patch.object(os, "lstat", counted("lstat", os.lstat)), patch.object(os.path, "islink", counted("islink", os.path.islink)), \
-                patch.object(os.path, "getsize", counted("getsize", os.path.getsize)):
+        # Every way to ask about a file a second time, not only the three the old code used. Path.stat and Path.open
+        # are named too: Python 3.10's pathlib keeps its own reference to os.stat.
+        asks = [(os, n) for n in ("lstat", "stat", "open")] + [(os.path, n) for n in ("islink", "getsize", "isfile", "exists", "isdir")] \
+            + [(Path, "stat"), (Path, "open"), (io, "open"), (builtins, "open")]
+        with contextlib.ExitStack() as stack:
+            for where, name in asks:
+                stack.enter_context(patch.object(where, name, counted(name, getattr(where, name))))
             texts = fp.scan(self.root)[0]
         self.assertEqual(texts, [(f"d/{i:02}.py", 1) for i in range(50)])
         self.assertLess(sum(calls.values()), 60, calls)

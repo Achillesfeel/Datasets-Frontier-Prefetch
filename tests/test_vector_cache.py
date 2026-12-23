@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+import zipfile
 
 try:
     import numpy as np
@@ -167,6 +168,10 @@ class VectorCache(Base):
             self.assertEqual((last.embedded, last.reused), (0, 20))
             last.embed(Counting(), docs[0])
             self.assertEqual((last.embedded, last.reused), (15, 25))
+            mp.VectorCache(self.cache).embed(Counting(), docs[0] + docs[1])      # one run that uses more than KEEP
+            after = mp.VectorCache(self.cache)
+            after.embed(Counting(), docs[0] + docs[1])
+            self.assertEqual((after.embedded, after.reused), (0, 40))
 
     def test_a_damaged_cache_is_embedded_again(self):
         flag = "--vector-cache", str(self.cache)
@@ -210,17 +215,27 @@ class VectorCache(Base):
 
     def test_the_cache_holds_no_project_text_or_path(self):
         self.main("one", "--vector-cache", str(self.cache))
-        stored = b"".join(p.name.encode() + p.read_bytes() for p in self.cache.iterdir())
-        self.assertNotIn(b"average", stored)
-        self.assertNotIn(b"m3.py", stored)
+        files = list(self.cache.iterdir())
+        self.assertEqual(len(files), 2)
+        for file in files:
+            self.assertRegex(file.name, r"\A[0-9a-f]{32}\.npz\Z")
+            with np.load(file, allow_pickle=False) as f:      # read as stored: text in an array or compressed is seen too
+                arrays = {name: f[name] for name in f.files}
+            self.assertEqual({name: (a.dtype, a.shape) for name, a in arrays.items()},
+                             {"keys": (np.dtype(np.uint8), (FILES, 16)), "vecs": (np.dtype(np.float32), (FILES, 32))})
+            with zipfile.ZipFile(file) as z:
+                stored = b"".join(z.read(name) for name in z.namelist())
+            for word in ("average", "m3.py"):
+                for coding in ("utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"):
+                    self.assertNotIn(word.encode(coding), stored, f"{word} as {coding}")
 
-    def refused(self, value, why):
+    def refused(self, value, why, *more):
         before, said = sorted(self.base.rglob("*")), io.StringIO()
         with contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()), \
                 unittest.mock.patch.object(mp, "Embedder", side_effect=AssertionError("a model was loaded")), \
                 unittest.mock.patch.object(mp, "missing_parts", return_value=[]), self.assertRaises(SystemExit) as stop:
             mp.main(["--root", str(self.root), "--report", str(self.report), "--out-dir", str(self.out),
-                     "--device", "cuda", "--model-dir", "one", "--vector-cache", value])
+                     "--device", "cuda", "--model-dir", "one", "--vector-cache", value, *more])
         self.assertEqual(stop.exception.code, 2)
         self.assertIn(why, said.getvalue())
         self.assertEqual(sorted(self.base.rglob("*")), before)
@@ -255,9 +270,11 @@ class VectorCache(Base):
         self.assertEqual(len(list(beside.glob("*.npz"))), 1)
 
     def test_it_is_refused_where_nothing_is_embedded_here(self):
+        # exit 2 is every usage error (--live-index also refuses --device), so each refusal is told by its own words
         for other in (("--live-index", str(self.base)), ("--keywords-only",)):
-            self.assertEqual(self.main("x", "--vector-cache", str(self.cache), *other, models=())[0], 2)
-        self.assertEqual(self.main("x", "--vector-cache", str(self.report))[0], 2)
+            with self.subTest(other=other[0]):
+                self.refused(str(self.cache), "--vector-cache is for meaning ranking", *other)
+        self.refused(str(self.report), "--vector-cache cannot be used")
         self.assertFalse(self.cache.exists())
 
 

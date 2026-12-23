@@ -73,9 +73,17 @@ class Base(unittest.TestCase):
 class Render(unittest.TestCase):
     def test_a_report_with_no_room_for_a_line_does_not_grind_through_the_project(self):  # F184
         picked = [(f"m{i}.py", 1, 40, "\n".join(["value = compute(rows)" * 3] * 40)) for i in range(2000)]
+        taken = []
+
+        def counted():
+            for chunk in picked:
+                taken.append(chunk[0])
+                yield chunk
         with unittest.mock.patch.object(mp.code_packet, "clip", side_effect=lambda s: s) as clip:
-            self.assertEqual(mp.render(picked, 100, "h" * 20, "value"), "")
-        self.assertLessEqual(clip.call_count, mp.SKIPS * 41)
+            self.assertEqual(mp.render(counted(), 100, "h" * 20, "value"), "")
+        self.assertLessEqual(len(taken), 256)         # the chunks themselves: however render reaches clip
+        self.assertGreater(clip.call_count, 0)        # else the count below is of nothing: render reached clip another way
+        self.assertLessEqual(clip.call_count, 10_496)  # 256 chunks of 41 lines, written out: a larger SKIPS must not pass
 
     def test_the_widest_cut_that_fits_is_still_chosen(self):
         body = "\n".join("needle" if i == 9 else "x" * 50 for i in range(40))
@@ -160,9 +168,10 @@ class Writes(Base):
         def cut(fh, **arrays):
             fh.write(b"half")
             raise KeyboardInterrupt
+        before = sorted(p.name for p in self.base.iterdir())
         with unittest.mock.patch.object(np, "savez", cut), self.assertRaises(KeyboardInterrupt):
             mp.VectorCache(self.base).save(self.base / "v.npz", {b"k" * 16: np.zeros(3, np.float32)}, [b"k" * 16])
-        self.assertEqual(list(self.base.glob("*.tmp")), [])
+        self.assertEqual(sorted(p.name for p in self.base.iterdir()), before)    # no half v.npz either, under any name
 
 
 class ReportsInsideTheProject(Base):

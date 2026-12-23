@@ -35,13 +35,18 @@ class Gpu:
         so.enable_mem_pattern = False
         so.log_severity_level = 3
         kind, _, n = self.device.partition(":")
-        if device not in ("auto", "cpu", "cuda") and (kind not in ("cuda", "dml") or not n):
-            raise ValueError(f"unknown device {device!r}: use auto, cpu, cuda, cuda:N or dml:N")
+        card = n.split(":")[0].strip()              # "dml:1:label" and "dml: +1" are card 1
+        # The name in use is checked, so a choice kept by an earlier run is held to the same rule as one typed in.
+        if self.device not in ("cpu", "cuda") and (kind not in ("cuda", "dml") or not card.removeprefix("+").isdecimal()):
+            raise ValueError(f"unknown device {self.device!r}: use auto, cpu, cuda, cuda:N or dml:N")
         prov = (["CPUExecutionProvider"] if self.device == "cpu" else ["CUDAExecutionProvider", "CPUExecutionProvider"] if self.device == "cuda"
-                else [("CUDAExecutionProvider" if kind == "cuda" else "DmlExecutionProvider", {"device_id": int(n.split(":")[0])}),
+                else [("CUDAExecutionProvider" if kind == "cuda" else "DmlExecutionProvider", {"device_id": int(card)}),
                       "CPUExecutionProvider"])
         self.sess = ort.InferenceSession(str(onnx), so, providers=prov)
         self.fixed = self.sess.get_providers()[0] != "CPUExecutionProvider"
+        if not self.fixed:
+            self.device = "cpu"                     # the card did not load and the runtime fell back without a word
+        self.dim = None                             # vector width, known after the first batch
         self.inputs = [i.name for i in self.sess.get_inputs()]
         self.pool, self.max_tokens, self.budget = pool, max_tokens, token_budget
         self.buckets = [b for b in BUCKETS if b < max_tokens] + [max_tokens]
@@ -72,10 +77,21 @@ class Gpu:
             out.append(vec[:real].astype(np.float16))
         return np.vstack(out)
 
+    def _width(self):
+        """The model's vector width, so an empty batch stacks with a full one."""
+        if getattr(self, "dim", None) is None:
+            try:
+                dim = self.sess.get_outputs()[0].shape[-1]
+            except (AttributeError, IndexError, TypeError):
+                dim = None
+            # A model may name its width instead of giving it: one empty row through the model tells.
+            self.dim = dim if isinstance(dim, int) and dim > 0 else self._run([[]], self.buckets[0]).shape[1]
+        return self.dim
+
     def embed(self, texts):
         """Vectors for the texts, in the order given."""
         if not texts:
-            return np.zeros((0, 1), dtype=np.float16)
+            return np.zeros((0, self._width()), dtype=np.float16)
         t = time.perf_counter()
         ids = [e.ids for e in self.tok.encode_batch(list(texts))]
         self.seconds["tokenise"] += time.perf_counter() - t
@@ -90,6 +106,7 @@ class Gpu:
                 out = np.zeros((len(texts), vec.shape[1]), dtype=np.float16)
             out[where] = vec
         self.seconds["card"] += time.perf_counter() - t
+        self.dim = out.shape[1]
         self.chunks += len(texts)
         self.tokens += sum(len(r) for r in ids)
         return out

@@ -104,12 +104,16 @@ class Decisions(unittest.TestCase):
         def spy(path, *args, **kwargs):
             opened.append(str(path).replace("\\", "/"))
             return real(path, *args, **kwargs)
+        # Only the fixture's own cloud folder: the temp folder may hold "cloud" in its path. walk gives relative paths.
+        in_folder = lambda path, name: Path(self.root, path).is_relative_to(self.root / name)
         index = self.base / "count"
-        with mock.patch.object(count, "online_only", side_effect=lambda info, path="": "cloud" in str(path).replace("\\", "/")), \
+        with mock.patch.object(count, "online_only", side_effect=lambda info, path="": in_folder(path, "cloud")), \
                 mock.patch.object(count, "open", spy, create=True):
             said = self.count("build", self.root, index)
             again = self.count("report", index)
-        self.assertFalse([p for p in opened if "cloud" in p], opened)
+        self.assertFalse([p for p in opened if in_folder(p, "cloud")], opened)
+        # The spy is on the path count.py reads through: the files it had to hash were seen.
+        self.assertEqual(sorted(Path(p).name for p in opened if in_folder(p, "here")), ["a.bin", "b.bin"], opened)
         self.assertIn("4 files", said)                          # counted with their size
         self.assertIn("online only, never opened: 2", said)
         self.assertIn("still to hash: 2", again)                # and the report says they are unchecked

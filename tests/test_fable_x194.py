@@ -2,6 +2,7 @@ import unittest
 
 import direct_run
 
+import ast
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
@@ -51,6 +52,20 @@ def test_x194_runs_on_python_38(tmp_path, monkeypatch, capsys):
     rows = json.loads(capsys.readouterr().out)
     assert code == 0
     assert rows == [{"path": "repos/cli/cli", "ok": True, "exit": 0, "data": {}}]
+
+
+def test_x194_source_has_nothing_python_38_lacks():
+    # The stand-ins above see only the calls the happy path makes on their own objects; the source shows the rest.
+    tree = ast.parse(script.read_text(encoding="utf-8"), feature_version=(3, 8))
+    guarded = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Try) and any("TypeError" in ast.unparse(h.type) for h in node.handlers if h.type):
+            guarded.update(id(n) for part in node.body for n in ast.walk(part))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            assert node.attr not in ("removeprefix", "removesuffix"), f"line {node.lineno}: str.{node.attr} needs Python 3.9"
+        if isinstance(node, ast.Call) and any(k.arg == "cancel_futures" for k in node.keywords):
+            assert id(node) in guarded, f"line {node.lineno}: cancel_futures needs Python 3.9 and no TypeError is caught"
 
 
 load_tests = direct_run.loader(globals())

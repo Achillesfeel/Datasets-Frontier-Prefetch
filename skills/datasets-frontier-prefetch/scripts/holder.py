@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 import unicodedata
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import numpy as np
 
@@ -72,17 +72,29 @@ class Held:
         t = time.perf_counter()
         self.root, self.dir = count.bind_root(root, index, create=False), Path(index)
         self.lock = threading.RLock()
-        self.saver = save.Saver(self.dir, Path(model).name, json.loads((self.dir / "manifest.json").read_text(encoding="utf-8"))["max_tokens"])
+        made = json.loads((self.dir / "manifest.json").read_text(encoding="utf-8"))
+        name = Path(os.path.abspath(model)).name            # `.` has no name of its own; the manifest's spelling stays, where it is this folder
+        kept = PureWindowsPath(str(made.get("model") or "")).name
+        if kept and (kept.casefold() == name.casefold() if os.name == "nt" else kept == name):
+            name = made["model"]
+        self.saver = save.Saver(self.dir, name, made["max_tokens"])
         m = self.saver.manifest
-        self.vec = None
+        self.vec, sizes = None, []
         if m["shards"]:
             parts = [np.load(self.dir / f"vectors-{n:05d}.npy") for n in m["shards"]]
-            rows = sum(len(p) for p in parts)
+            sizes = [len(p) for p in parts]
+            rows = sum(sizes)
             self.store = self._array(rows, parts[0].shape[-1])
             self.vec = np.concatenate(parts, out=self.store[:rows])
             del parts
-        self.hashes = [h for n in m["shards"] for h in (self.dir / f"hashes-{n:05d}.txt").read_text(encoding="ascii").split()]
-        self.texts = [x for n in m["shards"] for x in json.loads((self.dir / f"texts-{n:05d}.json").read_text(encoding="utf-8"))]
+        hashes = [(self.dir / f"hashes-{n:05d}.txt").read_text(encoding="ascii").split() for n in m["shards"]]
+        texts = [json.loads((self.dir / f"texts-{n:05d}.json").read_text(encoding="utf-8")) for n in m["shards"]]
+        for n, size, h, x in zip(m["shards"], sizes, hashes, texts):
+            if not size == len(h) == len(x):               # a cut-off write or a restored file: every later row would be another chunk's
+                raise ValueError(f"shard {n:05d} of the index does not agree with itself: {size} vectors, {len(h)} hashes "
+                                 f"and {len(x)} texts; build the index again")
+        self.hashes = [h for part in hashes for h in part]
+        self.texts = [x for part in texts for x in part]
         self.row = {h: i for i, h in enumerate(self.hashes)}
         self.files, self.where = {}, {}
         # code_first -> (rows, chunks, Keywords) of a small corpus, ("table", code_first) -> _table() of a larger one.
@@ -90,7 +102,7 @@ class Held:
         self.terms = mp.TermCounts(TERM_CHARS)             # keyed by content, so it outlives changes
         if (self.dir / "files.jsonl").exists():
             self._load_files()
-        self.copies = {}
+        self.copies = None                                 # None: no count index was loaded; one with no copies gives {}
         self.copy_stamps = {}
         if count_index:
             count.bind_root(root, count_index, create=False)
@@ -310,6 +322,14 @@ class Held:
     def may_remain(self, rel):
         """True unless this indexed file is known to be missing, or to be one a refresh would no longer index."""
         if self.readable(rel):
+            at = self.root                                 # renamed by case only: Windows and macOS still open the old
+            for name in rel.split("/"):                    # spelling, but the walk met the new one. resolve() gives the
+                try:                                       # disk's spelling on Windows only, so each folder is listed.
+                    if name not in os.listdir(at):
+                        return False
+                except OSError:                            # the folder that could not be listed: nothing is known
+                    return True
+                at = at / name
             return True
         try:
             (self.root / rel).stat()
@@ -457,6 +477,8 @@ class Held:
         out = self.fresh_lines(rel, max(1, line - margin), line + margin)
         if not out.get("found"):
             return {"confirmed": False, **out}
+        if not out["lines"]:                               # past the end: the note must not read as if the place was checked
+            return {"confirmed": False, "on_that_exact_line": False, **out, "note": f"the file has no line {line}; {out['note']}"}
         squash = lambda s: " ".join(s.split())
         window = squash(" ".join(s for _, s in out["lines"]))
         q = squash(quote)
@@ -493,6 +515,9 @@ class Held:
         t = time.perf_counter()
         if not len(self.hashes):
             return {"packet": "", "seconds": 0, "chunks_shown": 0, "searched": 0}
+        text = "# The report\n\n" + report.strip() + "\n\n## Code chosen for this report, most relevant first\n"
+        if len(text.encode("utf-8")) > limit:              # said, and the card is not used: no block could follow it
+            return {"packet": text, "seconds": round(time.perf_counter() - t, 3), "chunks_shown": 0, "searched": 0, "over_limit": True}
         q = self.embed([report])[0].astype(np.float32)
         with self.lock:
             scores = self.vec @ q
@@ -500,7 +525,7 @@ class Held:
             top = top[np.argsort(-scores[top])]
             texts = [self.texts[i] for i in top]
         order = mp.fuse(list(range(len(top))), mp.Keywords(texts, term_counts=self.terms).order(report))
-        text, shown = "# The report\n\n" + report.strip() + "\n\n## Code chosen for this report, most relevant first\n", 0
+        shown = 0
         for j in order:
             i = int(top[j])
             places = self.where.get(self.hashes[i]) or []
@@ -508,6 +533,7 @@ class Held:
                 continue
             rel, a, b = places[0]
             rel = rel.encode("utf-8", "backslashreplace").decode("utf-8")    # a POSIX name that is not UTF-8 holds lone surrogates
+            rel = "".join(c if " " <= c != "\x7f" else f"\\x{ord(c):02x}" for c in rel)    # and may hold a newline, which would start a heading
             more = f"   (identical in {len(places) - 1} other places)" if len(places) > 1 else ""
             block = f"\n### {rel} lines {a}-{b}{more}\n" + "\n".join(f"{a + k:5}  {mp.code_packet.clip(s)}" for k, s in enumerate(body_of(self.texts[i]).split("\n"))) + "\n"
             if len(text.encode("utf-8")) + len(block.encode("utf-8")) > limit:
@@ -634,8 +660,8 @@ class Held:
             return self.copy_stamps[path] == (st.st_size, st.st_mtime_ns)
         known = current_stamp(rel)
         same = [p for p in self.copies.get(rel, []) if p != rel and current_stamp(p)] if known else []
-        note = "from the tokenless count index; it is as fresh as that index" if self.copies else "no count index was loaded"
-        if self.copies and not known:
+        note = "from the tokenless count index; it is as fresh as that index" if self.copies is not None else "no count index was loaded"
+        if self.copies is not None and not known:
             note = ("the count index has no current hash of this file, so copies cannot be told: it changed since the count, "
                     "is not in it under this path, or had no other file of its size")
         return {"path": rel, "identical_files": len(same), "shown": same[:30], "note": note}
@@ -653,9 +679,19 @@ class Held:
 CANNOT_START = 2                          # exit code for an error that every start would repeat; argparse uses it too
 
 
+class Server(ThreadingHTTPServer):
+    """On Windows SO_REUSEADDR lets a second program bind a port that is listened on, so the port is asked for alone."""
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def listen(port):
-    """The server, without its handler. A port in use is an OSError. Windows would let two programs listen on one port,
-    so a fixed port is tried first; a strict bind would also refuse it for minutes after a holder there has ended."""
+    """The server, without its handler. A port in use is an OSError. On Windows the bind itself refuses a port that is
+    listened on, so two holders started together cannot both have it; the probe first only gives the plainer message."""
     if port:
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.5) as probe:
@@ -665,7 +701,7 @@ def listen(port):
         else:
             if not itself:
                 raise OSError("another program listens on it")
-    return ThreadingHTTPServer(("127.0.0.1", port), None)
+    return Server(("127.0.0.1", port), None)
 
 
 def start(a):
@@ -734,15 +770,16 @@ def start(a):
         replace_file(tmp, d / "LIVE.json")
 
     def drop_note():
-        """Remove LIVE.json, unless another holder on this index has written its own since."""
+        """Remove LIVE.json, unless another holder on this index has written its own since. Returns what was done, for the log."""
         try:
             if json.loads((d / "LIVE.json").read_text(encoding="utf-8"))["token"] != ticket:
-                return
+                return "left (another holder's)"
         except FileNotFoundError:
-            return
+            return "already gone"
         except (ValueError, KeyError, TypeError):           # any other OSError goes to the caller: whose notice it is cannot be told
             pass
         (d / "LIVE.json").unlink(missing_ok=True)
+        return "removed"
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -750,6 +787,12 @@ def start(a):
 
         def do_POST(self):
             if not secrets.compare_digest((self.headers.get("X-Token") or "").encode("utf-8", "replace"), ticket.encode()):
+                try:                                        # closing with the body unread would reset the connection
+                    self._drain(int(self.headers.get("Content-Length") or 0))
+                except ValueError:
+                    pass
+                except OSError:                             # the sender hung up: nobody is left to read the 403
+                    return
                 return self._send({"error": "wrong or missing token"}, 403)
             held.asked += 1
             try:
@@ -761,8 +804,10 @@ def start(a):
                     raise ValueError("the batch is too large")
                 b = json.loads(self.rfile.read(length) or b"{}")
                 if self.path == "/stop":
-                    self._send({"stopping": True})
-                    threading.Thread(target=server.shutdown, daemon=True).start()
+                    try:
+                        self._send({"stopping": True})
+                    finally:                                # a client that hung up before the reply has still asked
+                        threading.Thread(target=server.shutdown, daemon=True).start()
                     return
                 out = {"/ask": lambda: held.ask(b.get("report", ""), int(b.get("max_bytes") or 24000)),
                        "/chunks": lambda: held.ranked(b["report"], int(b["max_bytes"]), b.get("code_first") is True),
@@ -805,16 +850,29 @@ def start(a):
 
     server.RequestHandlerClass = Handler
     since, started_ns = time.strftime("%Y-%m-%d %H:%M:%S"), time.time_ns()     # the second does not jump with daylight saving
-    note(first=True)
-    ram = held.ram_mb()
-    print(f"LIVE: {len(held.files):,} files, {len(held.hashes):,} chunks in {ram:,.0f} MB of RAM (limit {a.ram_mb:,} MB), loaded from the SSD copy in "
-          f"{held.load_seconds:.1f}s, card {held.device}, port {server.server_address[1]}" + (" | OVER THE RAM LIMIT" if ram > a.ram_mb else ""), flush=True)
+    try:
+        note(first=True)
+        ram = held.ram_mb()
+        print(f"LIVE: {len(held.files):,} files, {len(held.hashes):,} chunks in {ram:,.0f} MB of RAM (limit {a.ram_mb:,} MB), loaded from the SSD copy in "
+              f"{held.load_seconds:.1f}s, card {held.device}, port {server.server_address[1]}" + (" | OVER THE RAM LIMIT" if ram > a.ram_mb else ""), flush=True)
+    except OSError:                                         # the notice or the log cannot be written: give back what the
+        done.set()                                          # finally below would have, then end with the same error
+        server.server_close()
+        for step in ((d / tmp_name).unlink, drop_note, held.saver.close, res.release):    # the .tmp holds the token
+            try:
+                step()
+            except Exception:
+                pass
+        raise
 
     def survived(what, exc):
         """One line in holder.log and the last error in status(); the thread carries on with its next tick."""
         text = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {type(exc).__name__}: {exc}"
         setattr(held, what, text)
-        print(f"{what.replace('_', ' ')}: {text}; the next tick tries again", flush=True)
+        try:
+            print(f"{what.replace('_', ' ')}: {text}; the next tick tries again", flush=True)
+        except OSError:                                     # a full disk under holder.log: status() still has it
+            pass
 
     def keeper():
         while not done.wait(a.every):
@@ -835,7 +893,10 @@ def start(a):
         while not done.wait(1.0):
             over, n = held.stalled(a.card_timeout, 0.05)       # checked first: a stall matters more than idleness
             if over:
-                print(f"card stalled: an embedding of {n} texts ran {over:.0f}s past its allowance; force-shut (exit 3)", flush=True)
+                try:
+                    print(f"card stalled: an embedding of {n} texts ran {over:.0f}s past its allowance; force-shut (exit 3)", flush=True)
+                except OSError:
+                    pass                                   # the exit matters more than the line in holder.log
                 done.set()                                 # no notice is started from here on; one being written ends first
                 if note_lock.acquire(timeout=2):
                     note_lock.release()
@@ -861,6 +922,13 @@ def start(a):
             sig = getattr(signal, name, None)
             if sig is not None and signal.getsignal(sig) == signal.SIG_DFL:    # one ignored, as under nohup, stays ignored
                 signal.signal(sig, on_signal)
+
+    def log(text):
+        try:
+            print(text, flush=True)
+        except OSError:                                     # a full disk under holder.log must not turn a stop into a crash
+            pass
+
     try:
         server.serve_forever()
     finally:
@@ -869,18 +937,18 @@ def start(a):
         server.server_close()
         # A re-index may be writing to the SSD copy. The lock is kept to the end, or the exit would cut a later write.
         while not held.lock.acquire(timeout=30):
-            print("stop: a write to the SSD copy is still running; waiting for it to end", flush=True)
+            log("stop: a write to the SSD copy is still running; waiting for it to end")
         try:
             held.saver.close()
         except Exception as exc:                            # still a stop: keep must not start the holder again
-            print(f"stop: the last write failed: {type(exc).__name__}: {exc}; the next refresh does that part again", flush=True)
+            log(f"stop: the last write failed: {type(exc).__name__}: {exc}; the next refresh does that part again")
         res.release()
         try:
-            drop_note()
+            how = drop_note()
         except OSError as exc:                              # still a stop: keep must not start the holder again
-            print(f"stop: LIVE.json could not be removed: {type(exc).__name__}: {exc}; the next holder writes its own", flush=True)
+            log(f"stop: LIVE.json could not be removed: {type(exc).__name__}: {exc}; the next holder writes its own")
         else:
-            print("stopped: LIVE.json removed", flush=True)
+            log(f"stopped: LIVE.json {how}")     # the log must not say removed of a notice left in place
     if stopped_by:                                          # cleaned up; now end as the signal would have, with its exit status
         signal.signal(stopped_by[0], signal.SIG_DFL)
         os.kill(os.getpid(), stopped_by[0])
@@ -904,8 +972,13 @@ def check_start(a):
             raise ValueError("manifest.json has no valid max_tokens")
         if not isinstance(m.get("shards"), list) or any(type(n) is not int or n < 0 for n in m["shards"]):
             raise ValueError("manifest.json has no valid list of shards")
+        # Written the way index.py wrote it, it is the same model: that covers `.`, `..` and names only this system
+        # allows. Otherwise compare the folder's own name: `.` has none, a manifest from Windows read elsewhere is one
+        # whole name, and Windows does not tell letter case apart.
         if "model" in m and Path(str(m["model"])).name != Path(a.model).name:
-            raise ValueError(f"the index was made with another model: {m['model']}")
+            made, given = PureWindowsPath(str(m["model"])).name, Path(os.path.abspath(a.model)).name
+            if not made or (made.casefold() != given.casefold() if os.name == "nt" else made != given):
+                raise ValueError(f"the index was made with another model: {m['model']}")
         for n in m["shards"]:
             for name in (f"vectors-{n:05d}.npy", f"hashes-{n:05d}.txt", f"texts-{n:05d}.json"):
                 if not (Path(a.index) / name).is_file():

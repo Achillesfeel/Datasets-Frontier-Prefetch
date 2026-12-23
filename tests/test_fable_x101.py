@@ -25,7 +25,7 @@ def test_x101_names_stay_on_one_line(monkeypatch):
         return texts, Counter({evil: 2}), Counter({evil: 20}), Counter({"." + evil: 2}), 0
 
     monkeypatch.setattr(folder_packet, "scan", fake_scan)
-    monkeypatch.setattr(folder_packet, "head_of", lambda path, head, *, details=False: ("real body", False, 10))
+    monkeypatch.setattr(folder_packet, "head_of", lambda path, head, *, details=False: ("real body", False, 10, True))
     text, facts = folder_packet.build(Path(evil), 300_000, 2_500)
     lines = text.splitlines()
     assert facts["shown"] == 2
