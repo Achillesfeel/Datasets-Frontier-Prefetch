@@ -18,6 +18,17 @@ Start with the [short guide](../SKILL.md). From this skill folder use `python -I
 - Extend an index already built rather than starting again. A second single-thread hash of 18 GB repeated `count.py`'s work.
 - Search live skill folders only. Archived `SKILL.md` copies flood searches (about 10,000 of about 13,225 on one disk).
 
+## Everything for one job
+
+```bash
+python -I -B "scripts/packet.py" --root "<project>" --brief "<job>/BRIEF.md" --out "<job>/PREFETCH.md" --for job --command "python -m unittest tests.test_x"
+```
+
+- Use `--for slice` for a small, targeted change and `--for job` when the work also has to check the history, correct the docs and be written up.
+- The brief may name a line, a function or nothing. [What each one fetches](packets.md#everything-a-job-needs)
+- Give the packet to an agent in its prompt, or to a [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents) workflow in its `context` key.
+- When an agent says something is missing, build one more with `--missing-from ANSWER.md`. Stop there.
+
 ## Meaning packet
 
 Write one Markdown file per question in `reports/`. Each `reports/NAME.md` produces `packets/NAME.md`. Add `--wide-bytes` to also get `packets/wide/NAME.md`, a second packet at that byte size from the same search.
@@ -29,6 +40,8 @@ python -I -B scripts/meaning_packet.py --root project --reports-dir reports --ou
 This uses the local model on the fastest device, usually the GPU. Add `--live-index LANE/index` to search an open holder instead, or `--keywords-only` to skip the model. Put reports and packets in the private folder described in [Safety](#safety). Read failed rows before continuing. Use [grouped questions](meaning-packets.md#grouped-questions) for several related lookups.
 
 ## Code packet
+
+Without `--for`, `packet.py` holds only the places a brief names and the tests that mention those files.
 
 ```bash
 python -I -B "scripts/packet.py" --root "<project>" --brief "<job>/BLOCK.md" --command "python -m unittest tests.test_x"

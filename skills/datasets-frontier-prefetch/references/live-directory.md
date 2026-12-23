@@ -98,7 +98,7 @@ python -I -B scripts/bridge.py LANE/index copies src/app.py
 python -I -B scripts/bridge.py LANE/index ask "Which function reads the input?" --out answer.md
 ```
 
-`ask` cuts the best match down when it is larger than `--max-bytes` (default 24,000). If the packet says none of the code fits, ask again with a larger limit. It does not mean nothing was found.
+When no match fits whole under `--max-bytes` (default 24,000), `ask` shows the part of one around the line that fits the question best. If the packet says a larger limit is needed, not one line fitted: ask again with a larger limit. It does not mean nothing was found.
 
 Set `PREFETCH_LIVE` to the index folder to leave it out of each `bridge.py` command. Use `--model MODEL` on open to select the local model explicitly. The default refresh interval is 60 seconds. Set `--every 0` for manual refreshes. Search results can lag pending edits. Confirm important lines again.
 

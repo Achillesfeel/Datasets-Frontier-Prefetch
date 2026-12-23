@@ -8,8 +8,8 @@
     {
       "name": "datasets-frontier-prefetch",
       "source": "./",
-      "description": "Build numbered packets from local files or plain questions, keep a project in RAM for repeat lookups and check quotes against current source. Gather evidence without launching readers.",
-      "version": "1.12.0"
+      "description": "Fetch what a job needs before it starts: the code, who uses it, its tests, docs and history. Pack files or plain questions with line numbers and check quotes against current source. Keep a project in RAM for repeat lookups. It launches no agents.",
+      "version": "1.12.1"
     },
     {
       "name": "datasets-frontier-bare-agents",
@@ -17,7 +17,7 @@
         "source": "github",
         "repo": "Achillesfeel/Datasets-Frontier-Bare-Agents"
       },
-      "description": "Plan Claude readers and isolated workers, compare proposals and check evidence with Prefetch. Choose quick, review, adversarial or contest for a checked patch."
+      "description": "Match the shape to the job: a pair of agents for a small change, a checked workflow or contest for a bigger one. Plan the cost first, compare proposals and check evidence with Prefetch."
     }
   ]
 }

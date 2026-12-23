@@ -2,7 +2,8 @@
 
 Use this page to check a packet's rules, limits or omissions.
 
-- Use `packet.py` for excerpts of the code and tests that a brief names.
+- Use `packet.py --for slice` or `--for job` before a fix, a review or an agent's brief. See [everything a job needs](#everything-a-job-needs).
+- Use `packet.py` alone for excerpts of the code and tests that a brief names.
 - Use `folder_packet.py` for a capped overview of a folder.
 - Read [job packets](job-packets.md) when every listed file must arrive complete. The copied files give no protection. Get authority before you run code from them.
 - Read [meaning packets](meaning-packets.md) before you run `meaning_packet.py`. The rest of this page covers only `packet.py` and `folder_packet.py`.
@@ -32,6 +33,16 @@ python -I -B scripts/packet.py --root . --brief "WORK/brief.md" --out "WORK/PREF
 
 - Expect exit 0, `ok: true` and `scripts/packet.py` in `files`.
 - Open the packet and find lines 15-25 under **The code the brief names**.
+
+Fetch everything around that code with the same brief.
+
+```text
+python -I -B scripts/packet.py --root . --brief "WORK/brief.md" --out "WORK/JOB.md" --for job
+```
+
+- Expect exit 0, `ok: true` and `"for": "job"`. `uses`, `calls`, `tests` and `docs` name what was found.
+- `looked_back_days` says how far the history search went. It is `null` when no Git history could be read.
+- `left_out` counts what had no room. When it is above 0, `wide` is the path of the wider packet.
 
 Build one folder packet.
 
@@ -67,9 +78,11 @@ Try one real brief or small folder before you broaden the run.
 - **Everything is matched by name.** A call made through a variable, a name built at run time or a config file is not found. The packet shows where to look. It does not prove who calls what.
 - Git is only read. Nothing the repository configures is run, and nothing is fetched. A shallow clone has only the history it holds.
 
-Measured on 48 past commits in 4 repositories, not looked at while this was built. One changed line was named and the packet was built from the commit before. Of the 149 other files each change went on to touch, the packet without `--for` held 31, `--for slice` 44 and `--for job` 74, or 80 with the wider one. The changed line itself was in all 48. With only the commit's one-line title as the brief, `--for job` held 102 of 197 files by meaning on the graphics card and 83 by keywords alone, and showed the first changed line in 11 and 9 of 48. So name the place when you can. About half of what a job touches is still not there: treat the packet as a head start, not as the whole truth.
+Measured on 48 past commits in 4 repositories, not looked at while this was built. Not all 4 are public, so the figures cannot be rerun from here. One changed line was named and the packet was built from the commit before. Of the 149 other files each change went on to touch, the packet without `--for` held 31, `--for slice` 44 and `--for job` 74, or 80 with the wider one. The changed line itself was in all 48. With only the commit's one-line title as the brief, `--for job` held 102 of 197 files by meaning on the graphics card and 83 by keywords alone, and showed the first changed line in 11 and 9 of 48. So name the place when you can. About half of what a job touches is still not there: treat the packet as a head start, not as the whole truth.
 
 ## Code packets
+
+The path rules, guards and secret rules below hold with `--for` too. The excerpt and test rules, and the order in which things are cut for size, are for `packet.py` without it.
 
 ### Paths and guards
 
@@ -107,12 +120,14 @@ Save one JSON object per line as `WORK/briefs.jsonl`. Only `root` and `brief` ar
 
 ```json
 {"root": ".", "brief": "WORK/brief.md", "out": "WORK/one.md", "span": 20}
+{"root": ".", "brief": "WORK/brief-2.md", "out": "WORK/two.md", "for": "slice"}
 ```
 
 ```text
 python -I -B scripts/packet.py --list-file "WORK/briefs.jsonl" --jsonl
 ```
 
+- A line may also hold `commands`, `max_bytes`, `tests`, `for`, `wide_bytes`, `missing_from` and `keywords_only`.
 - Paths in the list start from the current folder, not the list file.
 - Give each brief its own `out`. Two briefs that would write one file, such as two in one folder that both default to `PREFETCH.md`, are refused with exit 2 before anything is written.
 - Do not combine `--list-file` with `--root`, `--brief` or `--out`.

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.12.1
+
+- Every page now covers `packet.py --for slice` and `--for job`: the README, the full guide, the packet, whole-file, meaning and local Git pages, and the plugin description. 1.12.0 described them on the skill page and one reference page only. No script changed.
+
 ## 1.12.0
 
 - **New: `packet.py --for slice` and `--for job`** fetch what every step of a job needs before it starts. A slice gets the whole function, who uses it, what it calls and reads, the same lines in other files and its tests. A job also gets the files that change with it, the docs that mention it, its history and how changes are written up. The brief may name a line, a function or nothing at all. On 48 past commits, with one changed line named, the packet held 74 of the 149 other files the change touched, against 31 without `--for`.
