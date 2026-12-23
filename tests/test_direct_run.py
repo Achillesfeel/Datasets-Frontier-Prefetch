@@ -25,7 +25,10 @@ class DirectRunTests(unittest.TestCase):
             runs = list(pool.map(lambda path: subprocess.run([sys.executable, str(path)], capture_output=True, text=True, timeout=300), files))
         for path, run in zip(files, runs):
             with self.subTest(file=path.name):
-                self.assertEqual(run.returncode, 0, run.stderr[-500:])
+                self.assertEqual(run.returncode, 0, run.stderr[-500:] or run.stdout[-500:])
+                if "pytest.main(" in path.read_text(encoding="utf-8"):
+                    self.assertRegex(run.stdout, r"(?m)^\d+ (passed|skipped)")
+                    continue
                 ran = re.search(r"^Ran (\d+) tests? in ", run.stderr, re.M)
                 self.assertIsNotNone(ran, run.stderr[-500:])
                 self.assertEqual(int(ran.group(1)), collected(path),

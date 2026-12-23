@@ -14,13 +14,15 @@ No known copy does not prove uniqueness. Check the files before deleting anythin
 --threads auto times 1, 4, 8 and 16 readers on the first files and keeps the fastest: that is the live tuning,
 and the best number depends on the SSD and on what else is using it. The hashes made while tuning are kept.
 
---seconds and a file named STOP in INDEX stop the hashing, tuning included, before the next file is opened.
+--seconds stops the hashing, tuning included, before the next file is opened. A file named STOP in INDEX
+does the same within about half a second, because it is looked for twice a second.
 Files already being read are finished and saved. One build at a time may use an INDEX.
 """
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -361,6 +363,21 @@ def load(index):
     return files, read_hashes(d / "hashes.tsv")
 
 
+def fit(name, width):
+    """name cut and padded to width terminal columns, its characters unchanged. A mark stays with its letter."""
+    out, used = "", 0
+    for c in name:
+        if unicodedata.category(c) in ("Mn", "Me", "Cf") and c != "\xad" or "\u1160" <= c <= "\u11ff" or "\ud7b0" <= c <= "\ud7ff":
+            columns = 0                            # accents, joiners, and the Hangul vowels and finals macOS splits off
+        else:
+            columns = 2 if unicodedata.east_asian_width(c) in "WF" else 1
+        if used + columns > width:
+            break
+        out += c
+        used += columns
+    return out + " " * (width - used)
+
+
 def report(a):
     files, hashes = load(a.index)
     key = {}                                   # path -> matching stored hash
@@ -404,11 +421,41 @@ def report(a):
     print(f"\n{'folder':46} {'files':>8} {'MB':>8} {'copy also outside':>18} {'MB':>7} {'copy inside':>19} {'MB':>7} {'no known copy MB':>16}")
     for name, v in sorted(stat.items(), key=lambda kv: -kv[1][1])[:a.top]:
         name = name.encode("utf-8", "backslashreplace").decode("utf-8").replace("\t", "\\t")
-        print(f"{name[:46]:46} {v[0]:>8,} {v[1] / 1e6:>8,.0f} {v[2]:>18,} {v[3] / 1e6:>7,.0f} {v[4]:>19,} {v[5] / 1e6:>7,.0f} {(v[1] - v[3] - v[5]) / 1e6:>16,.0f}")
+        print(f"{fit(name, 46)} {v[0]:>8,} {v[1] / 1e6:>8,.0f} {v[2]:>18,} {v[3] / 1e6:>7,.0f} {v[4]:>19,} {v[5] / 1e6:>7,.0f} {(v[1] - v[3] - v[5]) / 1e6:>16,.0f}")
     (Path(a.index) / "report.json").write_text(json.dumps({k: v for k, v in stat.items()}), encoding="utf-8")
     note = code_packet.size_note(total, len(files))
     if note:
         print(f"\n{note}")
+
+
+class Output:
+    """Standard output that goes quiet once its reader has closed the pipe (| head), so the work itself still finishes."""
+    def __init__(self, out):
+        self.out, self.quiet = out, out is None
+
+    def attempt(self, call, *args):
+        try:
+            call(*args)
+        except OSError as exc:
+            # Windows reports a closed pipe as EINVAL. Any other error, such as a full disk, is still an error.
+            if not (isinstance(exc, BrokenPipeError) or os.name == "nt" and exc.errno == errno.EINVAL):
+                raise
+            self.quiet = True
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                null = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    os.dup2(null, self.out.fileno())   # text still buffered goes here, so the flush at exit does not fail
+                finally:
+                    os.close(null)
+
+    def write(self, text):
+        if not self.quiet:
+            self.attempt(self.out.write, text)
+        return len(text)
+
+    def flush(self):
+        if not self.quiet:
+            self.attempt(self.out.flush)
 
 
 def main():
@@ -426,7 +473,10 @@ def main():
     r.add_argument("--top", type=int, default=40)
     a = ap.parse_args()
     try:
-        {"build": build, "report": report}[a.cmd](a)
+        with contextlib.redirect_stdout(Output(sys.stdout)):
+            {"build": build, "report": report}[a.cmd](a)
+            with contextlib.suppress(OSError):         # an error other than a closed pipe shows at exit, as before
+                sys.stdout.flush()
     except (ValueError, OSError) as exc:
         ap.print_usage(sys.stderr)
         print(f"{ap.prog}: error: {exc}", file=sys.stderr)

@@ -4,13 +4,14 @@
   index.py status INDEX
 
 build can be stopped and started as often as you like: it stops cleanly at --seconds, when a file named STOP
-appears in INDEX, or on Ctrl-C, and the next build carries on. A file is redone only when its size or modified
+appears in INDEX, or on Ctrl-C, and the next build carries on. SIGTERM and SIGHUP also save the index first, and then
+end the process as that signal always does; one that is ignored (nohup) stays ignored. A file is redone only when its size or modified
 time changed. A chunk whose exact text was seen before, anywhere in the tree, is never embedded twice.
 
 build refuses, with exit code 3 and the paths named, when a folder under ROOT could not be listed or a file could
 not be measured. A file the scan could not see is not a deleted file, so nothing is removed from the index.
 
-The meter prints, every --meter seconds (default 10): files done of files to do, megabytes read, chunks seen, chunks that were
+The meter prints, every --meter seconds (default 10; 0 turns it off): files done of files to do, megabytes read, chunks seen, chunks that were
 new, the rates, and where the time went. Three things can limit a run and the meter names the one that does:
   SSD   reading the files          CPU   cutting, hashing and tokenising          GPU   embedding
 
@@ -19,6 +20,7 @@ new, the rates, and where the time went. Three things can limit a run and the me
 """
 import argparse
 import collections
+import contextlib
 import json
 import queue
 import signal
@@ -28,6 +30,7 @@ import time
 import types
 from pathlib import Path
 
+STARTED = time.time_ns()  # before the slow imports below: a STOP file newer than this is meant for this run
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 # Run as a script, status and help need none of these modules, so they skip the load. Importers always get them all.
 if __name__ != "__main__" or sys.argv[1:2] not in (["status"], ["-h"], ["--help"]):
@@ -51,7 +54,7 @@ class Meter:
         self.s = {"ssd": 0.0, "cpu": 0.0, "starved": 0.0, "blocked": 0.0}
 
     def line(self, g, saver):
-        dt = time.perf_counter() - self.t0
+        dt = max(time.perf_counter() - self.t0, 1e-6)
         n, cpu = self.n, self.s["cpu"] + g.seconds["tokenise"]
         parts = {"SSD": self.s["ssd"], "CPU": cpu, "GPU": g.seconds["card"]}
         # Who waits on whom decides it. Reader seconds are summed over all readers, so they cannot be compared with the card's.
@@ -80,14 +83,27 @@ def to_do(root, texts, done):
     return todo
 
 
-def build(a):
+def stop_mtime(out):
+    """Modified time of the STOP file in nanoseconds, or None when there is none."""
+    try:
+        return (out / "STOP").stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def build_index(a, hold_signals, caught):
     root, out = Path(a.root), Path(a.index)
+    left = stop_mtime(out)    # a STOP file from before this build; an importer's build starts here, a script's at STARTED
+    started = getattr(a, "started", None)
+    if left is not None and started is not None and left >= started:
+        left = None           # made while the modules were loading: it is meant for this build
     if (out / "LIVE.json").exists():
         raise SystemExit("index already held; refresh through the bridge instead")
     root = count.bind_root(root, out, ("manifest.json", "files.jsonl", "vectors-*.npy"))
     saver = save.Saver(out, Path(a.model).name, a.max_tokens)
-    (out / "STOP").unlink(missing_ok=True)      # left from an earlier stop; one that appears from here on is honoured
-    meter = Meter()
+    if left is not None and stop_mtime(out) == left:      # left from an earlier stop; a newer one is honoured
+        (out / "STOP").unlink(missing_ok=True)
+        print("removed a STOP file made before this build started", file=sys.stderr, flush=True)
     t = time.perf_counter()
     unseen = []               # folders the scan could not list and files it could not measure
     texts = [(rel, size) for rel, size in mp.folder_packet.scan(root, unseen=unseen)[0]
@@ -101,19 +117,19 @@ def build(a):
         raise SystemExit(UNSEEN_EXIT)
     todo = to_do(root, texts, saver.done)
     if todo:
-        t = time.perf_counter()
         g = gpu.Gpu(a.model, max_tokens=a.max_tokens, token_budget=a.token_budget)
-        meter.t0 += time.perf_counter() - t      # loading the model stays out of the meter's rates
     else:                                        # nothing to embed: the meter only needs zero counters
         g = types.SimpleNamespace(device="not loaded", seconds={"tokenise": 0.0, "card": 0.0}, chunks=0)
+    hold_signals()            # from here on the index changes; before this a kill loses nothing and stays immediate
+    a.changing = True         # main reads this: a failure from here on is not a wrong command line
     saver.remove_files(set(saver.done).difference(rel for rel, _ in texts))
-    meter.n["todo"] = len(todo)
     print(f"scan: {len(texts):,} text files in {scan_s:.0f}s ({len(texts) / max(scan_s, 1e-6):,.0f} files/s) | already indexed "
           f"{len(texts) - len(todo):,} | to do {len(todo):,} | on disk {len(saver.known):,} chunks | card {g.device}", flush=True)
     stop = threading.Event()
     q = queue.Queue(maxsize=256)
     unread = []               # files that could not be read; each is named on stderr and they are counted in the last line
-    failed = []               # errors from the reader or from single files; the first is raised again once the index is saved
+    failed = []               # errors from single files; reported after the summary, once the index is saved
+    broken = []               # the error that ended the reader itself, if any; raised again once the index is saved
 
     def load_one(rel):
         if stop.is_set():          # the rest of a submitted batch is not wanted after a stop
@@ -168,7 +184,7 @@ def build(a):
         try:
             reader()
         except BaseException as exc:
-            failed.append(exc)
+            broken.append(exc)
         finally:
             put(None)              # sent while the main loop still reads, or it would wait forever
 
@@ -176,6 +192,8 @@ def build(a):
         while a.meter > 0 and not stop.wait(a.meter):
             print(meter.line(g, saver), flush=True)
 
+    meter = Meter()           # started here, so the scan and loading the model stay out of the meter's rates
+    meter.n["todo"] = len(todo)
     threading.Thread(target=run_reader, daemon=True).start()
     threading.Thread(target=ticker, daemon=True).start()
     buf, seen = [], set()         # (hash, text) pairs: one append, so Ctrl-C cannot leave a hash without its text
@@ -210,6 +228,11 @@ def build(a):
                     break
                 if (out / "STOP").exists():
                     why = "stopped by the STOP file"
+                    with contextlib.suppress(OSError):         # done with: a clock that differs must not make it stop the next build too
+                        (out / "STOP").unlink()
+                    break
+                if caught:
+                    why = f"stopped by {signal.Signals(caught[0]).name}"
                     break
                 t1 = time.perf_counter()
                 try:
@@ -245,12 +268,40 @@ def build(a):
             print(f"could not save the index after a failure: {exc!r}", file=sys.stderr, flush=True)
         raise
     saver.close()
-    if failed:
-        raise failed[0]
+    if broken:
+        raise broken[0]
     print(meter.line(g, saver), flush=True)
     print(f"{why} | index now holds {saver.manifest['files']:,} files and {saver.manifest['vectors']:,} vectors in {len(saver.manifest['shards'])} shards "
           f"| the card waited for files {meter.s['starved']:.0f}s; the reader waited for the card {meter.s['blocked']:.0f}s"
           + (f" | could not read {len(unread):,} files, left as they were" if unread else ""), flush=True)
+    if failed:                # not a ValueError or OSError: main would report those as a build that broke off
+        raise SystemExit(f"{len(failed)} file(s) could not be indexed; first: {failed[0]!r}")
+
+
+def build(a):
+    """Build the index. A SIGTERM or SIGHUP that would kill the process is held until the index is saved, then delivered."""
+    caught, held = [], []
+
+    def hold_signals():
+        if threading.current_thread() is not threading.main_thread():      # handlers can only be set from the main thread
+            return
+        for name in ("SIGTERM", "SIGHUP"):                                 # Windows has no SIGHUP
+            sig = getattr(signal, name, None)
+            if sig is not None and signal.getsignal(sig) == signal.SIG_DFL:      # ignored (nohup) or handled by the caller: left alone
+                held.append(sig)
+                signal.signal(sig, lambda signum, _: caught.append(signum))
+
+    try:
+        build_index(a, hold_signals, caught)
+    except BaseException as exc:
+        if caught:                # the signal below ends the process before anyone else can report this
+            print(f"build failed while stopping: {exc!r}", file=sys.stderr, flush=True)
+        raise
+    finally:
+        for sig in held:
+            signal.signal(sig, signal.SIG_DFL)
+        if caught:                # callers still see a process ended by the signal, even when the terminal is gone
+            signal.raise_signal(caught[0])
 
 
 def status(a):
@@ -260,7 +311,7 @@ def status(a):
                       "max_tokens": m["max_tokens"], "index_mb": round(size / 1e6, 1)}))
 
 
-def main():
+def main(started=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build")
@@ -271,10 +322,11 @@ def main():
     b.add_argument("--max-tokens", type=int, default=256)
     b.add_argument("--token-budget", type=int, default=0, help="Tokens in one card call (default: 4096 up to 256 tokens, else 8192).")
     b.add_argument("--readers", type=int, default=READERS, help=f"Files read at once (default {READERS}).")
-    b.add_argument("--meter", type=float, default=METER_S, help=f"Seconds between meter lines (default {METER_S}).")
+    b.add_argument("--meter", type=float, default=METER_S, help=f"Seconds between meter lines (default {METER_S}; 0 turns it off).")
     s = sub.add_parser("status")
     s.add_argument("index")
     a = ap.parse_args()
+    a.started = started
     if a.cmd == "build" and a.readers < 1:
         ap.error("--readers must be at least 1")
     if a.cmd == "build" and not a.token_budget:
@@ -282,8 +334,13 @@ def main():
     try:
         {"build": build, "status": status}[a.cmd](a)
     except (OSError, ValueError) as exc:
-        ap.error(str(exc))
+        if not getattr(a, "changing", False):      # nothing indexed yet: a bad ROOT, INDEX or option
+            ap.error(str(exc))
+        what = " ".join(str(exc).splitlines()) or repr(exc)
+        print(f"build failed: {what}; the next build carries on from the last part that was saved",
+              file=sys.stderr, flush=True)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
-    main()
+    main(STARTED)

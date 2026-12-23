@@ -117,6 +117,13 @@ def printable(text):
     return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
+def one_line(text):
+    """printable() for a name: control characters, line breaks and backslashes are escaped too, so it stays on one line."""
+    return printable("".join(
+        c.encode("unicode_escape").decode("ascii") if c in "\\\u2028\u2029" or ord(c) < 32 or 127 <= ord(c) < 160 else c
+        for c in text))
+
+
 def is_junction(path):
     check = getattr(os.path, "isjunction", None)   # Python 3.12 and later
     if check or os.name != "nt":
@@ -173,7 +180,7 @@ def footer(total, shown, binary, unreadable, size):
 def tree_rows(parts, count, size, budget):
     rows = []
     for p in parts[:MAX_TREE_ROWS]:
-        row = f"- {printable(p)}: {count[p]:,} files, {size[p] / 1e6:,.1f} MB\n"
+        row = f"- {one_line(p)}: {count[p]:,} files, {size[p] / 1e6:,.1f} MB\n"
         cost = len(row.encode("utf-8"))
         if cost > budget:
             break
@@ -192,16 +199,16 @@ def build(root, max_bytes, head, out=None):
                       "Files and Folders or Full Disk Access)")
     total, mb = sum(count.values()), sum(size.values()) / 1e6
     parts = sorted(count)
-    lines = [MARKER, f"Folder: {root.as_posix()}",
+    lines = [MARKER, f"Folder: {one_line(root.as_posix())}",
              f"{total:,} files, {mb:,.1f} MB. Package and cache folders are left out of the count. "
              f"Not opened because the name looks like a secret: {secrets}.",
              f"A script built this packet. A file over {head:,} bytes is shown from its start only; each heading says which."]
     if unseen:
-        names = ", ".join(packet.clip(name) for name in unseen[:3]) + (", ..." if len(unseen) > 3 else "")
-        lines.append(f"Could not be listed or measured, so missing from every count and list below: {len(unseen):,} ({names}).")
+        names = ", ".join(packet.clip(one_line(name)) for name in unseen[:3]) + (", ..." if len(unseen) > 3 else "")
+        lines.append(f"Could not be listed or measured, so missing from the tree, file counts and contents below, but counted as unreadable in the last line: {len(unseen):,} ({names}).")
     lines += ["", "## Tree (two levels): files, MB"]
     intro = printable("\n".join(lines) + "\n")
-    types = printable(", ".join(f"{k} {n:,}" for k, n in kinds.most_common(15)) or "(no files)")
+    types = one_line(", ".join(f"{k} {n:,}" for k, n in kinds.most_common(15)) or "(no files)")
     if len(types.encode("utf-8")) > max_bytes // 4:
         types = "(types omitted for size)"
     contents = f"\n## File types\n{types}\n\n## Contents\n"
@@ -231,7 +238,7 @@ def build(root, max_bytes, head, out=None):
         if clipped:
             prefix = "" if n <= head else f"first {consumed:,} shown, "
             how = prefix + f"long lines clipped at {packet.MAX_LINE_CHARS} characters"
-        block = f"### {printable(rel)} ({n:,} bytes, {how})\n{body}\n\n"
+        block = f"### {one_line(rel)} ({n:,} bytes, {how})\n{body}\n\n"
         cost = len(block.encode("utf-8"))
         if cost > room:
             break

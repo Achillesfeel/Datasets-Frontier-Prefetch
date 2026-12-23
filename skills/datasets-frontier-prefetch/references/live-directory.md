@@ -2,9 +2,15 @@
 
 Use a live directory when many questions or agents need the same tree. A holder keeps the text index in RAM and answers from it.
 
-- Run commands from the skill folder. In a clone it is `skills/datasets-frontier-prefetch`. On Linux, use `python3` instead of `python`.
-- Replace `project`, `LANE`, `COUNT` and `MODEL` with your own paths. Quote paths that contain spaces.
-- Keep `LANE` and `COUNT` outside `project`. A lane inside the root gets a count but no held index.
+- Run commands from the skill folder. In a clone it is `skills/datasets-frontier-prefetch`. On Linux, or if `python` is not found, use `python3`.
+- `project` is the folder you want to search. This page also calls it the tree or the root.
+- `LANE` is the folder for one run. It holds the opening count, the index and the logs.
+- `COUNT` is the folder for a separate count. `INDEX` is the folder for a separately built index.
+- `MODEL` is the folder that holds your local model.
+- Replace those five names with your own full paths. Do the same for `reports`, `packets`, `findings.tsv`, `checked-a.tsv`, `checked-b.tsv` and `answer.md`. Quote paths that contain spaces.
+- Keep `LANE`, `COUNT`, `INDEX`, `reports`, `packets`, the `.tsv` files and `answer.md` outside the skill folder.
+- Replace `src/app.py`, the line numbers, the quoted words and the questions with your own.
+- Keep `LANE` and `COUNT` outside `project`. A lane inside `project` gets a count but no held index.
 - See [meaning-packets.md](meaning-packets.md) for the optional packages and local model.
 - This feature never launches a reader. Sending a packet to a model is a separate decision and cost.
 
@@ -54,7 +60,7 @@ python -I -B scripts/lane.py open project LANE --note "parser check"
 python -I -B scripts/lane.py status LANE
 ```
 
-- Do not rely on the exit code. `open` can exit 0 with `held` false.
+- Do not rely on the exit code. `open` can exit 0 with `held` false. When the holder is not live within 300 seconds, `open` stops it with every process it started.
 - **Count-only.** `held` is false. The lane has the opening count, so `changed`, `close` and a disk `check` still work. Live packets and `bridge.py` calls need a holder. Read `why_not_held`.
 - **Held.** `held` is true. It records that the holder started at opening.
 - **Live.** `live` is true. The holder answers now.
@@ -95,14 +101,14 @@ python -I -B scripts/bridge.py LANE/index ask "Which function reads the input?" 
 
 Set `PREFETCH_LIVE` to the index folder to leave it out of each `bridge.py` command. Use `--model MODEL` on open to select the local model explicitly. The default refresh interval is 60 seconds. Set `--every 0` for manual refreshes. Search results can lag pending edits. Confirm important lines again.
 
-A lane manages `holder.py keep` for you. For a separately built index use `python -I -B scripts/holder.py keep PROJECT INDEX --model MODEL` in a dedicated terminal. Use `python -I -B scripts/bridge.py INDEX stop` to finish your standalone holder. Keep each index with one project and one writer.
+A lane manages `holder.py keep` for you. For a separately built index use `python -I -B scripts/holder.py keep project INDEX --model MODEL` in a dedicated terminal. Use `python -I -B scripts/bridge.py INDEX stop` to finish your standalone holder. Keep each index with one project and one writer.
 
 ## GPU and reservation
 
 - The holder loads the model at start, then frees the GPU after 30 idle seconds. The index stays in RAM.
 - The next packet, `ask` or new chunk reloads the model on demand.
 - In `status`, `holder.card` names the device and `holder.card_held` shows whether the model is loaded.
-- `holder.last_refresh_age_seconds` is the time since the last successful refresh. `holder.keeper_error` and `holder.card_keeper_error` show the last error each background thread survived, with its time. A large age with an error means automatic refreshes are failing; read `holder.log`.
+- `holder.last_refresh_age_seconds` is the time since the last successful refresh. `holder.keeper_error` and `holder.card_keeper_error` show the last error each background thread survived, with its time. A large age with an error means automatic refreshes are failing; read the file `holder.log` in the lane.
 - `--gpu-idle 120` waits longer before release. `--gpu-idle 0` keeps the model loaded, so ask first on a shared computer.
 - `--reserve` asks Windows to lock the index pieces, pin memory and keep the computer awake. It does not lock the project. On Linux and macOS it reserves nothing, and `status` says so.
 
@@ -174,10 +180,10 @@ These numbers are from one tree of 320,000 files and 12 GB on one laptop, measur
 
 ## When something fails
 
-- **`held` is false.** Read `why_not_held`, then `index.log` or `holder.log` in the lane. Close the lane, fix the cause and open it again. When the holder is not live within 300 seconds, `open` stops it with every process it started. If `why_not_held` says the holder is not confirmed stopped, check the processes it names first.
+- **`held` is false and `live` is not true.** Read `why_not_held`. If it says the holder is not confirmed stopped, check whether the processes it names are still running. If one is, stop here and ask the owner. Otherwise read `index.log` or `holder.log` in the lane. Close the lane, fix the cause and open a new lane in a fresh directory.
 - **`held` is true but `live` is false.** Pause the batch. The holder may be restarting, so check `status` again.
 - **`held` is false but `live` is true.** `close` will not stop this holder. The owner can run `python -I -B scripts/bridge.py LANE/index stop`.
-- **The project folder is away.** When the root cannot be reached, a refresh fails and the index is kept as it was. Files in a folder that cannot be listed stay indexed until they are known to be missing.
+- **The project folder cannot be reached.** Make the folder reachable again. If you opened with `--every 0`, run `python -I -B scripts/bridge.py LANE/index refresh`. Then check `holder.last_refresh_age_seconds` in `status`: it is the time since the last successful refresh. Until a refresh succeeds, the index is kept as it was, and `find` and `ask` answer from it. Files in a folder that cannot be listed stay indexed until they are known to be missing.
 - **`cannot start: port ...`.** Another program listens on the port given to `holder.py --port`. `holder.py` exits 2 before it loads the index and `keep` does not try again. Leave `--port` out to get a free one.
 - **Exit 3 from `lane.py`.** The lane is in the wrong state, another `open` of it is still running or a holder notice exists. Do not delete `LIVE.json` to get past it.
 - **Exit 4 from `lane.py`.** The folder has no `LANE.json`, or the file is damaged.

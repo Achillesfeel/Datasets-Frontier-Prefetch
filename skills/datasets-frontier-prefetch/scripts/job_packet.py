@@ -112,6 +112,7 @@ def write_job(root, names, out, max_bytes):
     body, hashes = bytearray(), {}
     with tempfile.TemporaryDirectory(dir=out.parent) as temp:
         stage = Path(temp) / "job"
+        stage.mkdir(mode=0o700)                             # the rename keeps this mode: sources may be private
         for name in names:
             path = checked_path(root / name, root)
             if not path.is_relative_to(root) or path.relative_to(root).as_posix() != name:      # text: Path ignores case on Windows

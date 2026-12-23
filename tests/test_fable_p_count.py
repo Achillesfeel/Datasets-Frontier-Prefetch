@@ -178,7 +178,7 @@ class Packets(Temp):
         with patch.object(os, "scandir", no_list), patch.object(os, "lstat", no_size):
             text, facts = fp.build(self.root, 2000, 100)
         self.assertEqual((facts["unreadable_skipped"], facts["size_skipped"], facts["shown"]), (2, 0, 1))
-        self.assertIn("missing from every count and list below: 2 (gone.md, results)", text)
+        self.assertIn("counted as unreadable in the last line: 2 (gone.md, results)", text)
         self.assertNotIn("all 1 text files", text)
         self.assertIn("2 unreadable", text)
 

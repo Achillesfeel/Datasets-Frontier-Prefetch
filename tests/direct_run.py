@@ -4,9 +4,11 @@ import inspect
 import io
 import sys
 import tempfile
-import types
 import unittest
+from collections import namedtuple
 from pathlib import Path
+
+Captured = namedtuple("Captured", "out err")       # as pytest's: by name or unpacked
 
 
 # An index whose last write failed keeps its writer lock until the process ends, so Windows cannot delete its folder yet.
@@ -20,7 +22,7 @@ class Capture:
         self.out, self.err = io.StringIO(), io.StringIO()
 
     def readouterr(self):
-        got = types.SimpleNamespace(out=self.out.getvalue(), err=self.err.getvalue())
+        got = Captured(self.out.getvalue(), self.err.getvalue())
         for stream in (self.out, self.err):
             stream.seek(0)
             stream.truncate()

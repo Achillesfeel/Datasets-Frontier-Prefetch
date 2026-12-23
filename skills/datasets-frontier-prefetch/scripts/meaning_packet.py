@@ -20,7 +20,11 @@ INDEX must be live and belong to PROJECT. There is no fallback: otherwise the ru
 --vector-cache DIR keeps each model's vectors in DIR, so a later run embeds only new and changed chunks. DIR must be
 outside PROJECT.
 Each REPORTS/<name>.md gives PACKETS/<name>.md, and with --wide-bytes also PACKETS/wide/<name>.md for a second
-pass. Prints one JSON row per report: report, out, bytes, method (keywords, or keywords+meaning), ran_on, note.
+pass. Without it, an earlier wide packet stays when the report succeeds, and the row's note says so. When the report
+fails, its earlier packets go.
+Prints one JSON row per report: report, out, bytes, method (keywords, or keywords+meaning), ran_on, note.
+The suffix may be in any letter case (.MD). Such a file is passed over when another report has its name in other letter
+case, and the ._ files macOS leaves beside others are never reports.
 Exit 0 when every report got a packet, 1 when one failed, 2 when the input is refused.
 """
 import argparse
@@ -75,6 +79,17 @@ def implementation(rel):
             and not path.name.startswith("test_") and not path.stem.endswith(("_test", ".test", ".spec")))
 
 
+def identities(paths):
+    """What the file system calls each of these files, whatever the spelling of its path. One it cannot name is left out."""
+    out = set()
+    for p in paths:
+        with contextlib.suppress(OSError, ValueError):
+            st = os.stat(p)
+            if st.st_ino:                     # 0 where the file system gives no identity
+                out.add((st.st_dev, st.st_ino))
+    return out
+
+
 def chunks(root, code_first=False, skip=(), skip_files=()):
     """Pieces of every code and prose file in the project: (relative path, first line, last line, text). The files in
     skip, as relative paths, and packets this script wrote are left out. So are the files in skip_files, as paths:
@@ -82,12 +97,7 @@ def chunks(root, code_first=False, skip=(), skip_files=()):
     texts = folder_packet.scan(root)[0]
     if code_first:
         texts = [(rel, n) for rel, n in texts if implementation(rel)]
-    same = set()
-    for p in skip_files:
-        with contextlib.suppress(OSError, ValueError):
-            st = os.stat(p)
-            if st.st_ino:                     # 0 where the file system gives no identity
-                same.add((st.st_dev, st.st_ino))
+    same = identities(skip_files)
     out = []
     for rel, size in sorted(texts):
         if Path(rel).suffix.lower() not in CODE or size > MAX_FILE_BYTES or rel in skip:
@@ -265,7 +275,8 @@ class Keywords:
         self.k1, self.b = k1, b
 
     def order(self, query, matched=False):
-        """Every chunk number, best first; with matched, only those that share a word with the query."""
+        """Every chunk number, best first; with matched, only those that share a word with the query, and for code_words
+        also a leading chunk that directly follows such a chunk in the same file."""
         n, scores = len(self.counts), [0.0] * len(self.counts)
         for w in sorted(set(self.tokens(query))):
             if w not in self.df:
@@ -280,7 +291,8 @@ class Keywords:
 
 def by_score(scores, paths, matched=False):
     """Chunk numbers by keyword score, best first. paths is empty, or the file of each chunk. matched leaves out the
-    chunks that score nothing, whose order is only the order of the files."""
+    chunks that score nothing, whose order is only the order of the files. With paths, one that directly follows a
+    scoring chunk of its file may still take a leading slot."""
     n = len(scores)
     base = sorted((i for i in range(n) if scores[i] > 0 or not matched), key=lambda i: (-scores[i], i))
     if not paths:
@@ -471,20 +483,20 @@ class Embedder:
         return out
 
     def identity(self):
-        """Everything besides the text that decides a vector, for VectorCache. The model and tokenizer count by
-        content, so a replaced model never gets the old one's vectors."""
+        """Everything besides the text that decides a vector, for VectorCache. The tokenizer and every file
+        beside the model count by content, so a replaced model never gets the old one's vectors. One that cannot be read
+        counts by size and modification time."""
         parts = [self.pool, self.device, self.batch, self.runtime, MAX_TOKENS, BUCKETS]
         for path in sorted({self.folder / "tokenizer.json", *self.onnx.parent.iterdir()}):
             if not path.is_file() or path.name == CHOICE_FILE or path.name == ".DS_Store" or path.name.startswith("._"):
                 continue
-            name = path.name.lower()              # a file system that ignores case finds Model.onnx as model.onnx
-            if name == "tokenizer.json" or name.startswith(self.onnx.name.lower()):
-                digest = hashlib.sha256()
+            digest = hashlib.sha256()             # of every file: an ONNX model may keep its weights in a file of any name
+            try:
                 with open(path, "rb") as fh:
                     while block := fh.read(1 << 20):
                         digest.update(block)
                 parts.append((path.name, digest.hexdigest()))
-            else:                                 # an ONNX model may keep its weights in a file of any name
+            except OSError:                       # a file beside the model that this user cannot open must not lose the model
                 parts.append((path.name, path.stat().st_size, path.stat().st_mtime_ns))
         return repr(parts)
 
@@ -501,7 +513,8 @@ def replace_file(tmp, path):
 
 
 class VectorCache:
-    """Vectors of earlier runs, one .npz file per model in `folder`: a digest of each embedded text and its vector as
+    """Vectors of earlier runs, one .npz file in `folder` for each model, its settings and the library versions; files
+    of earlier combinations are not removed. A file holds a digest of each embedded text and its vector as
     float32, unrounded. No project text or path is stored. The digest covers the whole text a model sees, path
     included. file_chunks' hash does not, so it would give a copied or moved file the vector of another path.
     A run that finds nothing makes the very call an uncached run makes, and one that finds everything gets those same
@@ -537,7 +550,8 @@ class VectorCache:
         return np.stack([kept[k] for k in keys])
 
     def save(self, path, kept, keys):
-        """Least recently used first, so those go when there are more than KEEP."""
+        """Least recently used first, so those go when there are more than KEEP. A run that embeds nothing new does not
+        save, so its use of a vector does not count."""
         import numpy as np
         used = dict.fromkeys(keys)
         spare = [k for k in kept if k not in used]
@@ -615,16 +629,18 @@ def fastest(given, pool, fresh=False):
     the model, or per user when the model folder cannot be written, so only the first run pays for the timing;
     --probe times again."""
     import onnxruntime as ort
-    keeps = choice_files(given)
+    keeps, have = choice_files(given), devices()
     for keep in () if fresh else reversed(keeps):     # the user's own file first: it exists only where the shared one could not be written
         try:
             saved = json.loads(keep.read_text(encoding="utf-8"))
-            if isinstance(saved, dict) and saved.get("runtime") == ort.__version__ and saved.get("fastest") in devices():
+            # The runtime packages share version numbers, so a new list of devices is the sign that another one is installed.
+            if (isinstance(saved, dict) and saved.get("runtime") == ort.__version__ and saved.get("devices") == have
+                    and saved.get("fastest") in have):
                 return saved["fastest"], saved.get("chunks_per_second", {})
         except (OSError, ValueError):
             pass
     speeds = {}
-    for d in devices():
+    for d in have:
         s = time_device(given, d, pool)   # None is also a chip that cannot run the model, so the ones after it are still timed
         if s is not None:
             speeds[d] = s
@@ -635,7 +651,8 @@ def fastest(given, pool, fresh=False):
         try:
             if keep is not keeps[0]:
                 keep.parent.mkdir(parents=True, exist_ok=True)
-            keep.write_text(json.dumps({"runtime": ort.__version__, "fastest": best, "chunks_per_second": speeds}), encoding="utf-8")
+            keep.write_text(json.dumps({"runtime": ort.__version__, "devices": have, "fastest": best, "chunks_per_second": speeds}),
+                            encoding="utf-8")
             for old in keeps[keeps.index(keep) + 1:]:
                 with contextlib.suppress(OSError):
                     old.unlink()              # it would be read first and hide this newer choice
@@ -723,6 +740,17 @@ def drop_stale(rows, out_dir):
                     path.unlink()
 
 
+def note_old_wide(rows, out_dir):
+    """For a run that writes no wide packets: say in the row when an earlier run's wide packet is still there. It is
+    not removed, since it may still be wanted. A file that is not a meaning packet, or cannot be read, gets no note."""
+    for row in rows:
+        path = out_dir / "wide" / row["report"]
+        with contextlib.suppress(OSError, ValueError):
+            if row["ok"] and path.is_file() and code_packet.is_packet(path, MARKER):
+                left = f"a wide packet of an earlier run was left and may be out of date: {path}"
+                row["note"] = "; ".join(x for x in (row.get("note"), left) if x)
+
+
 def build_all(root, reports, out_dir, max_bytes, wide_bytes, embedders=None, note="", code_first=False, cache=None):
     """embedders: none, one, or several models; each adds one ranking to the merge. The project is embedded when the
     first report that can get a packet needs it, or never. cache: a VectorCache of earlier runs' vectors. A model that
@@ -794,6 +822,8 @@ def build_all(root, reports, out_dir, max_bytes, wide_bytes, embedders=None, not
         except (OSError, ValueError) as exc:
             rows.append(row | {"error": str(exc)})
     drop_stale(rows, out_dir)
+    if not wide_bytes:
+        note_old_wide(rows, out_dir)
     if cache:
         for row in rows:
             row["vectors"] = {"embedded": cache.embedded, "reused": cache.reused}
@@ -888,7 +918,14 @@ def build_live(root, live_index, reports, out_dir, max_bytes, wide_bytes, code_f
     # The holder has indexed the reports inside the root. Their chunks are dropped below, as build_all skips them,
     # so ask for the room they could have taken.
     top = Path(root).resolve()
-    own = {p.relative_to(top).as_posix() for p in (Path(r).resolve() for r in reports) if p.is_relative_to(top)}
+    own, own_files = set(), identities(reports)
+    for p in (Path(r).resolve() for r in reports):
+        if p.is_relative_to(top):
+            own.add(p.relative_to(top).as_posix())
+        else:
+            with contextlib.suppress(OSError):
+                if inside(p, top):                         # the root in another spelling: top / the whole path is that path
+                    own.add(p.as_posix())
     spare = 0
     for rel in own:
         with contextlib.suppress(OSError):
@@ -909,7 +946,8 @@ def build_live(root, live_index, reports, out_dir, max_bytes, wide_bytes, code_f
                 waiting.pop(0)
                 out = answers.pop(0) if answers else ask_holder(live_index, "/chunks", {"report": text, **options})
                 cs, searched = live_chunks(out)
-                cs = [c for c in cs if c[0] not in own]
+                mine = own | {rel for rel in {c[0] for c in cs} if own_files & identities([top / rel])}
+                cs = [c for c in cs if c[0] not in mine]
                 if not cs:
                     raise ValueError("no implementation files, retry without --code-first" if code_first
                                      else "the project has no code or prose files")
@@ -918,6 +956,8 @@ def build_live(root, live_index, reports, out_dir, max_bytes, wide_bytes, code_f
             except (OSError, ValueError) as exc:
                 rows.append(row | {"error": str(exc)})
     drop_stale(rows, out_dir)
+    if not wide_bytes:
+        note_old_wide(rows, out_dir)
     return rows
 
 
@@ -955,14 +995,36 @@ def probe(given, pool, use=None):
 def inside(folder, root):
     """Is folder, which need not exist yet, root itself or below it? Links are followed. The file system compares the
     folders, so another letter case or spelling of the same path does not matter."""
-    folder = folder.resolve()
+    folder = (Path.cwd() / folder).resolve()  # before Python 3.10 Windows may leave a missing relative path relative
     return any(p.exists() and p.samefile(root) for p in (folder, *folder.parents))
+
+
+def packet_name(report):
+    """A report's name as the packet folder may compare it: without letter case, and on macOS in one Unicode form."""
+    return (unicodedata.normalize("NFC", report.name) if sys.platform == "darwin" else report.name).casefold()
+
+
+def add_reports(reports, folder):
+    """Add the folder's reports to the list. Returns why the folder could not be listed, or an empty string."""
+    reports += sorted(p for p in folder.glob("*.md") if not p.name.startswith("._"))
+    # Outside Windows glob passes over .MD. Add those whose name is still free, so none makes the run be refused.
+    taken = {packet_name(p) for p in reports}
+    try:
+        others = sorted(p for p in folder.iterdir()
+                        if p.suffix.lower() == ".md" and not p.name.startswith("._") and p.is_file())
+    except OSError as exc:                    # glob hides this
+        return f"cannot list --reports-dir: {exc}"
+    for p in others:
+        if packet_name(p) not in taken:
+            taken.add(packet_name(p))
+            reports.append(p)
+    return ""
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Build meaning packets: the code each plain-language report is about.")
     ap.add_argument("--root", help="The project folder. Nothing outside it is read.")
-    ap.add_argument("--reports-dir", help="A folder of reports, one *.md each.")
+    ap.add_argument("--reports-dir", help="A folder of reports, one *.md each (the suffix in any letter case).")
     ap.add_argument("--report", action="append", default=[], help="One report file; repeat for more.")
     ap.add_argument("--out-dir", help="Where the packets go: <out-dir>/<report name>.")
     ap.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_BYTES, help=f"A packet's size limit (default {DEFAULT_MAX_BYTES:,}).")
@@ -996,11 +1058,14 @@ def main(argv=None):
         ap.error(f"not a folder: {a.root}")
     if not 1 <= batch <= 256 or a.max_bytes < 2000 or (a.wide_bytes and a.wide_bytes <= a.max_bytes):
         ap.error("--batch takes 1 to 256 (or low, middle, upper); --max-bytes at least 2000; --wide-bytes more than --max-bytes")
-    reports = [Path(p) for p in a.report] + (sorted(Path(a.reports_dir).glob("*.md")) if a.reports_dir else [])
+    reports = [Path(p) for p in a.report]
+    unlisted = add_reports(reports, Path(a.reports_dir)) if a.reports_dir else ""
     if not reports:
-        ap.error("no reports found")
-    if len({p.name.casefold() for p in reports}) != len(reports):
-        ap.error("report names must be distinct so each has its own packet")
+        ap.error("no reports found" + (f"; {unlisted}" if unlisted else ""))
+    if unlisted:
+        print(unlisted, file=sys.stderr)
+    if len({packet_name(p) for p in reports}) != len(reports):
+        ap.error("report names must be distinct so each has its own packet; a difference in letter case alone is not enough")
     if a.vector_cache is not None and (a.live_index is not None or a.keywords_only):
         ap.error("--vector-cache is for meaning ranking in this run; leave it out with --live-index and --keywords-only")
     if a.live_index is not None:
