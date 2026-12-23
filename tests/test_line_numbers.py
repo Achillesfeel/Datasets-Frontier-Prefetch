@@ -116,7 +116,7 @@ class Agreement(unittest.TestCase):
     def test_question_check_accepts_the_line_after_a_separator(self):
         import questions
         with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
+            root = Path(d).resolve()                 # as questions.py check passes it: a short name (RUNNER~1) is another path
             (root / "m.py").write_bytes(self.SOURCE.encode())
             body = ("report\n## Code chosen for this report, most relevant first\n\n### m.py lines 1-2\n"
                     "    1  a = 1\u2028b\n    2  target = 2\n")

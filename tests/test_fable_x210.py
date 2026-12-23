@@ -34,7 +34,7 @@ def test_x210_full_fsync_on_macos(tmp_path, monkeypatch):
         real(fd)
 
     # stand in for macOS: a fcntl module that has F_FULLFSYNC (there is none on Windows or Linux)
-    mac = types.SimpleNamespace(F_FULLFSYNC=51, fcntl=fake_fcntl)
+    mac = types.SimpleNamespace(F_FULLFSYNC=51, fcntl=fake_fcntl, LOCK_EX=2, LOCK_NB=4, flock=lambda fd, op: None)
     monkeypatch.setattr(save, "fcntl", mac, raising=False)
     monkeypatch.setattr(save.os, "fsync", counted)
     run(tmp_path / "a")
@@ -46,7 +46,7 @@ def test_x210_full_fsync_on_macos(tmp_path, monkeypatch):
         raise OSError(25, "not supported here")
 
     # a file system that refuses it: fall back to fsync, do not fail the save
-    monkeypatch.setattr(save, "fcntl", types.SimpleNamespace(F_FULLFSYNC=51, fcntl=refused), raising=False)
+    monkeypatch.setattr(save, "fcntl", types.SimpleNamespace(F_FULLFSYNC=51, fcntl=refused, LOCK_EX=2, LOCK_NB=4, flock=lambda fd, op: None), raising=False)
     run(tmp_path / "b")
     assert len(plain) >= 4
 

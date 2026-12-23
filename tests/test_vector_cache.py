@@ -200,6 +200,7 @@ class VectorCache(Base):
         self.assertTrue(packet)
         self.assertEqual(list(self.cache.iterdir()), [])
 
+    @unittest.skipUnless(os.name == "nt", "only Windows refuses for a moment, and only there is it tried again: elsewhere a refusal is permanent")
     def test_a_file_held_for_a_moment_is_still_saved(self):
         real, tries = mp.os.replace, []
 

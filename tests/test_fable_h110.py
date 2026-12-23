@@ -4,6 +4,7 @@ import unittest
 
 import direct_run
 
+import os
 from pathlib import Path
 import sys
 
@@ -23,6 +24,9 @@ def test_h110_rejects_name_not_spelled_as_on_disk(tmp_path, monkeypatch):
     # the path comes back as typed and the read succeeds whatever the case.
     monkeypatch.setattr(job, "checked_path", lambda path, base=None: path)
     monkeypatch.setattr(job, "read_file", lambda path: b"x = 1\n")
+    # Such a volume says the name is there, too: a Linux disk would not.
+    real_exists = os.path.lexists
+    monkeypatch.setattr(job.os.path, "lexists", lambda p: real_exists(p) or Path(p).name.lower() in map(str.lower, os.listdir(Path(p).parent)))
 
     good = job.write_job(root, ["readme.md", "src/main.py"], base / "good", 300_000)
     assert good["files"] == 2
