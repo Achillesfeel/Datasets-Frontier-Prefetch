@@ -67,6 +67,7 @@ For `meaning_packet.py`:
 - Read `packets/NAME.md` first. Use the wide packet only when evidence is missing.
 - It searches by meaning on the graphics card (GPU) and by keywords, then merges the two. `--device auto` is the default. It times each device once and uses the fastest.
 - Run heavy text ranking on the GPU, not the processor (CPU). Tests show it 9 to 27 times faster.
+- While another program keeps an NVIDIA card busy, such as a game, a run leaves the card alone, uses the processor and says so in `note`. Set `PREFETCH_DEVICE=dml:1` (the name it gives) to use the card anyway, or `cpu` to stay off it.
 - Check `ran_on` in the output. With no GPU it uses the processor. With no local model it uses keywords alone and says so in `note`.
 - Add `--keywords-only` for a few quick questions about a small tree, where loading the model takes longer than the search.
 

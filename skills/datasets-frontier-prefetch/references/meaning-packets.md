@@ -92,6 +92,8 @@ python -I -B scripts/meaning_packet.py --root PROJECT --report REPORTS/one.md --
 
 - Expect `"method": "keywords+meaning"`. Check `ran_on` for the device and `note` for any fallback.
 - Choose `--device auto`, `cpu`, `cuda` or `dml:N`. Any other name exits 2. DirectML devices work only on Windows.
+- With `auto`, a run leaves an NVIDIA card alone while another program keeps it 40% busy or more, such as a game. It uses the processor, and says so in `note`. To decide yourself in every script, set `PREFETCH_DEVICE` to the card's name, such as `dml:1`, or to `cpu`. A holder asks again each time it loads the model. On other cards the load is not known, so name `cpu` yourself. A sleeping card can take about a second to answer.
+- A card that failed is tried again after a day. `--probe` tries it now.
 - Let `--device auto` choose by timing. A laptop often lists its built-in graphics chip (`dml:0`) before its real card (`dml:1`).
 - On a graphics card, start at `--batch low`. The largest batch was the slowest at every length, and filling the card's memory stalled it. Keep the card's memory under about three quarters full.
 - Repeat `--model-dir` to merge several models. Add `@mean` to a folder whose model needs mean pooling.

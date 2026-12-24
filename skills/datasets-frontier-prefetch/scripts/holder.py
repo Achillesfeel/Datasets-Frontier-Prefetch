@@ -144,7 +144,7 @@ class Held:
             try:
                 if self.gpu is None:
                     t = time.perf_counter()
-                    self.gpu = gpu.Gpu(self.model, device=self.device or "auto", max_tokens=self.max_tokens, token_budget=4096)
+                    self.gpu = gpu.Gpu(self.model, device="auto", max_tokens=self.max_tokens, token_budget=4096)
                     self.device = self.gpu.device
                     self.gpu_load_seconds.append(round(time.perf_counter() - t, 2))
                     self.embedding = (time.monotonic(), len(texts))    # the embedding gets its whole allowance after a load
@@ -299,6 +299,8 @@ class Held:
                     changed.append(rel)
             if not self.root.is_dir():                     # whatever the walk counted: a missing root does not show files are gone
                 raise OSError("the project folder cannot be reached; the index is kept as it was")
+            if before and not seen and not skipped["inaccessible"]:    # so does a drive that is not plugged in: it lists as an empty folder
+                raise OSError("the project folder holds no text files now, as when a drive is not plugged in; the index is kept as it was")
             gone = [rel for rel in before if rel not in seen]
             if skipped["inaccessible"]:                    # a folder that could not be listed does not show its files are gone
                 gone = [rel for rel in gone if not self.may_remain(rel)]

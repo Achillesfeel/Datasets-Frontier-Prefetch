@@ -39,6 +39,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -649,11 +650,61 @@ def choice_files(given):
         return (d / CHOICE_FILE,)
 
 
+DEVICE_ENV = "PREFETCH_DEVICE"             # the user's own choice in place of auto, for every script that ranks or indexes
+BUSY = 40                                 # per cent: a card this busy three times running is in use by another program
+RETRY = 86_400                            # seconds before a card that failed is tried again
+load_seen = None                          # (when, load): two models chosen together ask the card once
+busy_note = ""                            # why the last automatic choice was the processor, or empty
+
+
+def card_load():
+    """How busy the NVIDIA card is in per cent, or None when this machine cannot say. The lowest of three readings, so
+    a moment's work does not count; a quiet card needs only one."""
+    lowest = None
+    for reading in range(3):
+        try:
+            done = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+                                  capture_output=True, text=True, timeout=5)
+            now = max(int(line) for line in done.stdout.split("\n") if line.strip())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return lowest
+        lowest = now if lowest is None else min(lowest, now)
+        if lowest < BUSY:
+            break
+        if reading < 2:
+            time.sleep(0.25)
+    return lowest
+
+
+def spare_card(choice):
+    """The chosen device, or the processor for this run when the card is busy with something else, such as a game."""
+    global busy_note, load_seen
+    if choice == "cpu":
+        busy_note = ""
+        return choice
+    fresh = load_seen is None or time.monotonic() - load_seen[0] > 5
+    if fresh:
+        load_seen = time.monotonic(), card_load()
+    load, busy_note = load_seen[1], ""
+    if load is not None and load >= BUSY:
+        busy_note = f"the graphics card is {load}% busy with another program, so this run used the processor; {DEVICE_ENV}={choice} uses the card anyway"
+        if fresh:
+            print(busy_note, file=sys.stderr, flush=True)
+        return "cpu"
+    return choice
+
+
 def fastest(given, pool, fresh=False):
     """(device name, {device: chunks a second}) over every device that works. A laptop often lists its built-in
     graphics chip before its real card, so the choice is made by timing, not by order. The answer is kept beside
     the model, or per user when the model folder cannot be written, so only the first run pays for the timing;
-    --probe times again."""
+    --probe times again. A card that failed is tried again after a day. A card busy with another program is left alone
+    for this run, and is not timed then, or it would be remembered as slow."""
+    global busy_note
+    own = os.environ.get(DEVICE_ENV, "").strip()
+    if own and own != "auto" and not fresh:
+        busy_note = ""
+        return own, {}
     import onnxruntime as ort
     keeps, have = choice_files(given), devices()
     for keep in () if fresh else reversed(keeps):     # the user's own file first: it exists only where the shared one could not be written
@@ -662,9 +713,15 @@ def fastest(given, pool, fresh=False):
             # The runtime packages share version numbers, so a new list of devices is the sign that another one is installed.
             if (isinstance(saved, dict) and saved.get("runtime") == ort.__version__ and saved.get("devices") == have
                     and saved.get("fastest") in have):
-                return saved["fastest"], saved.get("chunks_per_second", {})
+                speeds = saved.get("chunks_per_second", {})
+                failed = saved["fastest"] == "cpu" and any(d not in speeds for d in have)
+                if not failed or time.time() - keep.stat().st_mtime < RETRY:
+                    return spare_card(saved["fastest"]), speeds
         except (OSError, ValueError):
             pass
+    card = next((d for d in have if d != "cpu"), "cpu")
+    if not fresh and spare_card(card) != card:
+        return "cpu", {}
     speeds = {}
     for d in have:
         s = time_device(given, d, pool)   # None is also a chip that cannot run the model, so the ones after it are still timed
@@ -1057,6 +1114,8 @@ def load_models(models, wanted="auto", batch=DEFAULT_BATCH):
             continue
         try:
             device = fastest(given, pool)[0] if wanted == "auto" else wanted
+            if wanted == "auto" and busy_note and busy_note not in notes:
+                notes.append(busy_note)
         except Exception as exc:              # the runtime is installed but does not load: any other model or keywords still run
             notes.append(f"a model did not load: {type(exc).__name__}")
             continue

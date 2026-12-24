@@ -44,7 +44,7 @@ if __name__ != "__main__" or sys.argv[1:2] not in (["status"], ["-h"], ["--help"
 EMBED_AT = 1024           # new chunks gathered before the card is called
 READERS = 16              # files read at once: an SSD answers several requests together
 METER_S = 10              # seconds between meter lines
-UNSEEN_EXIT = 3           # build refused: the scan could not list a folder or measure a file
+UNSEEN_EXIT = 3           # build refused: the scan could not list a folder or measure a file, or found no text file at all
 STOP_SLACK_NS = 2_000_000_000      # FAT and exFAT keep modified times to 2 seconds, rounded down
 
 
@@ -119,6 +119,11 @@ def build_index(a, hold_signals, caught):
             names = ", ".join(mp.folder_packet.printable(n) for n in unseen[:10]) + (", ..." if len(unseen) > 10 else "")
             print(f"build refused: {len(unseen):,} folders or files under {root} could not be listed or measured ({names}). "
                   f"Nothing was removed from the index; run build again when they can be read.", file=sys.stderr, flush=True)
+            raise SystemExit(UNSEEN_EXIT)
+        if not texts and saver.done:      # a drive not plugged in, or a cloud folder not synced yet, lists as an empty folder
+            print(f"build refused: there are no text files under {root}, and the index holds {len(saver.done):,}. Nothing was removed "
+                  "from the index. If the drive or cloud folder is not there yet, run build again when it is. If the files are really "
+                  "gone, delete the index folder.", file=sys.stderr, flush=True)
             raise SystemExit(UNSEEN_EXIT)
         todo = to_do(root, texts, saver.done)
         if todo:

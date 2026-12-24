@@ -73,6 +73,7 @@ python -I -B scripts/meaning_packet.py --live-index LANE/index --root project --
 ```
 
 - A live batch refreshes once. Finish your edits first, and run the batch again after later edits.
+- A build or refresh that finds no text file at all is refused and keeps the index, because a drive that is not plugged in looks like an empty folder. If the files are really gone, delete the index folder.
 - A refresh that meets a running one waits for it (up to 240 seconds), then runs its own, so it includes every edit made before the call.
 - Open one packet and confirm a line from it before you add more reports.
 
