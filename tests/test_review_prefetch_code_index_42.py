@@ -250,9 +250,9 @@ def test_limits_at_the_edge_of_their_range_still_build(tree, capsys, options):
     assert "finished" in capsys.readouterr().out
 
 
-def test_empty_root_keeps_every_vector(tmp_path, monkeypatch, capsys):
-    """C499, characterization: a root that lists as empty drops the file records, not the vectors, so nothing is
-    embedded again when the files are back. This shows what the build does today; it is not a regression test."""
+def test_empty_root_keeps_every_file_and_vector(tmp_path, monkeypatch, capsys):
+    """C499: a root that lists as empty is refused, so the index still holds its files, and nothing is embedded again
+    when they are back."""
     np = pytest.importorskip("numpy")
     root, away, out = tmp_path / "root", tmp_path / "away", tmp_path / "out"
     root.mkdir()
@@ -271,13 +271,15 @@ def test_empty_root_keeps_every_vector(tmp_path, monkeypatch, capsys):
     assert first > 0
     root.rename(away)
     root.mkdir()                                  # the bare mount point: it lists, and it is empty
-    index.build(types.SimpleNamespace(**given))
+    with pytest.raises(SystemExit) as refused:
+        index.build(types.SimpleNamespace(**given))
+    assert refused.value.code == index.UNSEEN_EXIT
     empty = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     root.rmdir()
     away.rename(root)
     index.build(types.SimpleNamespace(**given))
     back = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
-    assert empty["files"] == 0 and empty["vectors"] == first      # records gone, vectors kept
+    assert empty["files"] == 1 and empty["vectors"] == first
     assert back["files"] == 1 and len(embedded) == first          # read again, embedded never again
 
 

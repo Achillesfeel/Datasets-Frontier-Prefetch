@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.12.2
+
+- **Behaviour change:** `index.py build` (exit 3) and the live index's refresh refuse a project in which they find no text file at all, and keep the index. A drive that was not plugged in used to empty the index's file list, and the build exited 0.
+- **Behaviour change:** with `--device auto`, a run leaves an NVIDIA card alone while another program keeps it 40% busy or more, such as a game. It uses the processor and says so. The new variable `PREFETCH_DEVICE` decides it for every script: a card's name, or `cpu`.
+- A graphics card that failed once is tried again after a day. It used to be left out until `--probe`.
+- A live index chooses its device again each time it loads the model.
+
 ## 1.12.1
 
 - Every page now covers `packet.py --for slice` and `--for job`: the README, the full guide, the packet, whole-file, meaning and local Git pages, and the plugin description. 1.12.0 described them on the skill page and one reference page only. No script changed.

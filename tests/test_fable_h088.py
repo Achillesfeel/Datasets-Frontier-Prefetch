@@ -30,12 +30,13 @@ def test_h088_file_indexed_during_walk_is_not_dropped(tmp_path, monkeypatch):
     held.files, held.where, held.small = {}, {}, {}
     held.refreshing, held.last_refresh, held.refreshed_at = False, None, None
     held.saver = FakeSaver()
+    held._set_file({"p": "kept.py", "s": 1, "m": 1, "c": []})
     held._set_file({"p": "dead.py", "s": 1, "m": 1, "c": []})      # indexed before the walk, no longer on disk
 
     def walk(root, prune=None, skipped=None):
         # The walk has passed the folder; a /lines question now indexes a new file there (current -> _reindex).
         held._set_file({"p": "late.py", "s": 3, "m": 5, "c": []})
-        return iter(())
+        return iter([("kept.py", 1, 1, False)])
 
     monkeypatch.setattr(holder.count, "walk", walk)
     out = held.refresh()
