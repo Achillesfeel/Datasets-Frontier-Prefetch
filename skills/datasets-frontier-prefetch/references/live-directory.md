@@ -37,6 +37,8 @@ python -I -B scripts/count.py report COUNT --depth 1
 
 - The count needs no model. It hashes only eligible files that share a size with another file.
 - It counts secret-looking names but never opens those files.
+- `--threads auto` times 1, 4, 8 and 16 readers on the first files and keeps the fastest. With fewer than 2,000 files to hash it uses 8. On one laptop 16 readers hashed 1,856 files a second against 653 with one. Pass a number to set it yourself.
+- `--meter N` sets the seconds between progress lines. In the report, `--top N` sets how many folders are listed (default 40).
 - `--seconds N`, or a file named `STOP` in `COUNT`, stops the hashing. Files already being read are finished and saved, so the next build carries on. That build removes the `STOP` file itself.
 - One build at a time may use `COUNT`. A second one exits 2.
 - "No known copy" does not prove a file is unique. Check the files themselves before deleting anything.
@@ -101,9 +103,11 @@ python -I -B scripts/bridge.py LANE/index ask "Which function reads the input?" 
 
 When no match fits whole under `--max-bytes` (default 24,000), `ask` shows the part of one around the line that fits the question best. If the packet says a larger limit is needed, not one line fitted: ask again with a larger limit. It does not mean nothing was found.
 
+`find` shows the first 20 matches. Add `--limit N` for more.
+
 Set `PREFETCH_LIVE` to the index folder to leave it out of each `bridge.py` command. Use `--model MODEL` on open to select the local model explicitly. The default refresh interval is 60 seconds. Set `--every 0` for manual refreshes. Search results can lag pending edits. Confirm important lines again.
 
-A lane manages `holder.py keep` for you. For a separately built index use `python -I -B scripts/holder.py keep project INDEX --model MODEL` in a dedicated terminal. A standalone holder refreshes every 300 seconds by default, so pass `--every 60` to match a lane. Use `python -I -B scripts/bridge.py INDEX stop` to finish your standalone holder. Keep each index with one project and one writer.
+A lane manages `holder.py keep` for you. For a separately built index use `python -I -B scripts/holder.py keep project INDEX --model MODEL` in a dedicated terminal. A standalone holder refreshes every 300 seconds by default, so pass `--every 60` to match a lane. Add `--count COUNT` so `copies` can answer. `keep` starts the holder again if it dies. Use `python -I -B scripts/bridge.py INDEX stop` to finish your standalone holder. Keep each index with one project and one writer.
 
 After you upgrade the skill, restart any holder that is still running. For a lane, the owner closes it and opens a new one in a fresh directory. For a standalone holder, run `python -I -B scripts/bridge.py INDEX stop` and then `holder.py keep` again.
 
@@ -115,6 +119,9 @@ After you upgrade the skill, restart any holder that is still running. For a lan
 - In `status`, `holder.card` names the device and `holder.card_held` shows whether the model is loaded.
 - `holder.last_refresh_age_seconds` is the time since the last successful refresh. `holder.keeper_error` and `holder.card_keeper_error` show the last error each background thread survived, with its time. A large age with an error means automatic refreshes are failing; read the file `holder.log` in the lane.
 - `--gpu-idle 120` waits longer before release. `--gpu-idle 0` keeps the model loaded, so ask first on a shared computer.
+- A reload costs about 0.35 seconds on a quiet PC and about 1.7 while agents and tests run. Holding the model costs about 260 MB of card memory. Raise `--gpu-idle` when questions come more than a minute apart on a busy PC.
+- A standalone holder also takes `--card-timeout SECONDS` (default 60). An embedding that runs that long past 0.05 seconds a text means the card has stalled. The holder then ends with exit 3, which frees the card, and `keep` starts it again from the copy on disk.
+- `--ram-mb N` (default 3,000) only prints a warning, once at the start, when a standalone holder uses more. It stops nothing.
 - `--reserve` asks Windows to lock the index pieces, pin memory and keep the computer awake. It does not lock the project. On Linux and macOS it reserves nothing, and the `reserved` notes say so.
 
 ```bash
@@ -139,7 +146,40 @@ python -I -B scripts/index.py build project LANE/index --model MODEL --seconds 6
 
 - Pass the same `--model MODEL` to `open`.
 - Stop a build with `--seconds N`, a file named `STOP` in the index folder, or Ctrl-C. The next `build` carries on.
-- `--max-tokens` defaults to 256. Shorter is faster and finds less. On one card with one small model, 128 tokens gave 385 chunks a second and placed 30 of 54 bugs, 256 gave 174 and 35, and 512 gave 56 and 41 (meaning ranking alone). Use 256 to map a big tree, and 512 where finding the exact code matters.
+- `--max-tokens` defaults to 256. Shorter is faster and finds less. On one card with one small model, 128 tokens gave 385 chunks a second and placed 30 of 54 bugs, 256 gave 174 and 35, and 512 gave 56 and 41 (meaning ranking alone, 4,096 tokens a call). Use 256 to map a big tree, and 512 where finding the exact code matters.
+
+### Tune the index
+
+`tune` times three token limits and four budgets on a spread of your project's own text, on this machine. It writes nothing to the project or an index. With the default `--device auto`, a first run saves the device choice beside the model. It takes about five minutes on an 8 GB laptop card. Do it once for each machine.
+
+```bash
+python -I -B scripts/index.py tune project --model MODEL
+```
+
+- Read `worth_setting` on the last line. When it is empty, leave `--token-budget` out: the default is within a tenth of the best.
+- When it names your token limit, pass the number beside that limit in `fastest` to `build` as `--token-budget`.
+- On the processor it tries smaller budgets, down to one text a call. It is much slower there, so add `--chunks 64`.
+- Close other programs that use the graphics card first. It counts the better of two passes for each setting, but a program that stays busy still skews it.
+
+The default is 4,096 tokens a call up to 256 tokens a chunk, and 8,192 above. On an 8 GB laptop card with one small model, the largest budget was the slowest at every length:
+
+| Longest chunk | Fastest budget | Chunks a second |
+|---|---:|---:|
+| 128 tokens | 4,096 | 385 |
+| 256 tokens | 4,096 | 174 |
+| 512 tokens | 8,192 | 60 |
+
+- `--readers N` sets the files read at once (default 16) and `--meter N` the seconds between progress lines (default 10).
+- Each progress line ends with what limits the run: `SSD`, `CPU` or `GPU`. In the build measured below it was the card. The drive was 97% idle.
+- Text that appears twice, anywhere in the tree, is embedded once.
+- Progress is saved in pieces of 4,096 chunks, each written whole. A crash loses at most the piece in progress.
+
+### Work in two grabs
+
+1. **First grab.** Open the lane, then run the work.
+2. **Second grab.** Run `changed` and `check` to see where the work went and confirm it, then `close`.
+
+You never read the whole lane. Go to the files you wanted changed, or let `changed` show you where to look.
 
 After the run, list the changes and check the findings.
 
@@ -156,7 +196,7 @@ python -I -B scripts/lane.py check LANE findings.tsv --out checked-a.tsv
 
 `changed` first asks the holder to re-read the edited files. Add `--no-refresh` when you only want the lists.
 
-A second chat with lane access can check the same findings, then either chat can compare.
+A second chat on this computer, on any login, can check the same findings. Tell it: "Enter this lane, run check on these findings, and we compare." Then either chat can compare.
 
 ```bash
 python -I -B scripts/lane.py check LANE findings.tsv --out checked-b.tsv
@@ -174,7 +214,7 @@ Only the chat that owns the lane runs `close`. The script does not check who run
 python -I -B scripts/lane.py close LANE
 ```
 
-- `close` writes `LANE/CLOSE.md` and stops the holder. It does not delete or move project files.
+- `close` writes `LANE/CLOSE.md` and stops the holder. The page holds your note, the times, the counts and the lists of files, cut at 200 each. It also holds the first line of every `VERIFY-REPORT.md` that was added or changed inside the project, so end each checker's work with one and put the verdict on its first line. It does not delete or move project files.
 
 ## Measured once
 
@@ -213,8 +253,9 @@ These numbers are from one tree of 320,000 files and 12 GB on one laptop, measur
 - **Hashes.** Count hashes are reused when size and time match. They describe the last count, not the file now.
 - **Root label.** `ROOT.sha256` hashes the resolved root path, not the contents. Moving the root requires a new index.
 - **Unlabelled indexes.** Keep old ones for reporting only. Build a new index and never add the label by hand.
-- **Exclusions.** The walk skips links, junctions, inaccessible entries and names with line breaks. The index also skips secret-looking names, skipped folders, unsupported types and files over 400,000 bytes. `confirm` answers `not an indexed text file` for those.
+- **Exclusions.** The walk skips links, junctions, inaccessible entries and names with line breaks. The index also skips secret-looking names, skipped folders, data files (`.json`, `.jsonl`, `.csv`, `.tsv` and logs), other unsupported types and files over 400,000 bytes. `changed` still lists every kind of file, because the count sees them all. `confirm` answers `not an indexed text file` for those.
 - **Secrets.** Detection uses names. A secret inside an ordinary source file can enter the index.
 - **Storage.** The index stores source text on disk and in RAM. Closing keeps the disk copy, and old text can remain after a file changes. Check `holder.ram_mb` in `status`, as nothing caps RAM.
+- **Reach.** The holder listens on this computer only.
 - **Isolation.** Neither a lane nor a copied job is a sandbox.
 - **Private files.** Keep `LIVE.json` private, as it holds the access token, port and root path. Never commit it, paste it or put it in a packet. Treat the whole lane as private too, because its logs, index and closing page can reveal paths or source text.

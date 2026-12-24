@@ -2,6 +2,7 @@
 
   index.py build ROOT INDEX --model DIR [--seconds N] [--max-tokens 256] [--token-budget N] [--readers 16] [--meter 10]
   index.py status INDEX
+  index.py tune ROOT --model DIR [--chunks 1024] [--device auto]
 
 build can be stopped and started as often as you like: it stops cleanly at --seconds, when a file named STOP
 appears in INDEX, or on Ctrl-C, and the next build carries on. SIGTERM and SIGHUP also save the index first, and then
@@ -16,13 +17,16 @@ new, the rates, and where the time went. Three things can limit a run and the me
   SSD   reading the files          CPU   cutting, hashing and tokenising          GPU   embedding
 
 --token-budget is the tokens in one card call. Left out, it follows the token limit: 4,096 up to 256 tokens and
-8,192 above. Time the intended workload before changing the batch size.
+8,192 above. tune times three token limits and four budgets on ROOT's own text and names the fastest for this machine.
+It writes nothing to ROOT or an index. With --device auto, a first run saves the device choice beside the model. A
+setting the card cannot hold is reported and the rest still run.
 """
 import argparse
 import collections
 import contextlib
 import json
 import queue
+import random
 import signal
 import sys
 import threading
@@ -44,6 +48,9 @@ if __name__ != "__main__" or sys.argv[1:2] not in (["status"], ["-h"], ["--help"
 EMBED_AT = 1024           # new chunks gathered before the card is called
 READERS = 16              # files read at once: an SSD answers several requests together
 METER_S = 10              # seconds between meter lines
+TUNE_LIMITS, TUNE_BUDGETS = (128, 256, 512), (4096, 8192, 16384, 32768)
+TUNE_CPU_BUDGETS = (512, 1024, 4096, 8192)   # one text a call can be the fastest on a processor
+TUNE_MARGIN = 1.1         # a budget is worth setting only when it beats the default by more than two runs differ by
 UNSEEN_EXIT = 3           # build refused: the scan could not list a folder or measure a file, or found no text file at all
 STOP_SLACK_NS = 2_000_000_000      # FAT and exFAT keep modified times to 2 seconds, rounded down
 
@@ -333,6 +340,67 @@ def status(a):
                       "max_tokens": m["max_tokens"], "index_mb": round(size / 1e6, 1)}))
 
 
+def sample(root, most):
+    """Up to `most` chunks from files spread over the project, reading no more files than that takes. Same tree, same chunks."""
+    files = sorted(rel for rel, size in mp.folder_packet.scan(root)[0]
+                   if Path(rel).suffix.lower() in mp.CODE and size <= mp.MAX_FILE_BYTES)
+    random.Random(0).shuffle(files)
+    texts = []
+    for rel in files:
+        try:
+            data = mp.read_text_file(Path(root) / rel)
+        except OSError:
+            continue
+        if data is not None:
+            texts += [mp.as_doc((rel, first, last, body)) for first, last, body, _ in file_chunks(mp.code_packet.decode(data)[0])]
+        if len(texts) >= most:
+            break
+    return texts[:most]
+
+
+def tune(a):
+    """Time each token limit and budget on real chunks of this project, on this machine."""
+    texts = sample(a.root, a.chunks)
+    if not texts:
+        raise ValueError(f"no text files to time under {a.root}")
+    g = gpu.Gpu(a.model, device=a.device, max_tokens=TUNE_LIMITS[0], token_budget=TUNE_BUDGETS[0])
+    device, budgets = g.device, TUNE_BUDGETS if g.fixed else TUNE_CPU_BUDGETS      # one device for every row
+    g, rows = None, []
+    print(f"{len(texts)} chunks\n{'max tokens':>10} {'token budget':>12} {'chunks/s':>9} {'card MB':>8}", flush=True)
+    for limit in TUNE_LIMITS:
+        for budget in budgets:
+            row = {"max_tokens": limit, "token_budget": budget}
+            try:
+                g = gpu.Gpu(a.model, device=device, max_tokens=limit, token_budget=budget)
+                took = []
+                for _ in range(2):                      # the better pass counts: a card compiles during its first, and
+                    t = time.perf_counter()             # another program can slow either one
+                    g.embed(texts)
+                    took.append(max(time.perf_counter() - t, 1e-9))
+                row |= {"chunks_per_second": round(len(texts) / min(took), 1), "card_mb": gpu.card_memory()[0]}
+            except (OSError, ValueError, ImportError):
+                raise                                   # a wrong model, device or install fails every row alike
+            except Exception as exc:                    # the runtime's own errors, such as a full card
+                row["error"] = " ".join(str(exc).split())[:200] or repr(exc)
+            g = None                                    # free the card before the next setting loads
+            rows.append(row)
+            print(f"{limit:>10} {budget:>12} {row.get('chunks_per_second', 'failed'):>9} {row.get('card_mb') or '-':>8}", flush=True)
+    speed = {(r["max_tokens"], r["token_budget"]): r["chunks_per_second"] for r in rows if "error" not in r}
+    if not speed:
+        print(f"no setting ran: {rows[0]['error']}", file=sys.stderr)
+        raise SystemExit(1)
+    fastest, default, worth = {}, {}, []
+    for limit in TUNE_LIMITS:
+        ran = [b for b in budgets if (limit, b) in speed]
+        default[str(limit)] = own = default_budget(limit)
+        if ran:
+            fastest[str(limit)] = best = max(ran, key=lambda b: speed[limit, b])
+            if speed[limit, best] > TUNE_MARGIN * speed.get((limit, own), 0):
+                worth.append(str(limit))
+    print(json.dumps({"device": device, "chunks": len(texts), "fastest": fastest, "default": default, "worth_setting": worth,
+                      "rows": rows}))
+
+
 def main(started=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -347,6 +415,11 @@ def main(started=None):
     b.add_argument("--meter", type=float, default=METER_S, help=f"Seconds between meter lines (default {METER_S}; 0 turns it off).")
     s = sub.add_parser("status")
     s.add_argument("index")
+    t = sub.add_parser("tune", help="time each token limit and budget on this machine")
+    t.add_argument("root")
+    t.add_argument("--model", required=True)
+    t.add_argument("--chunks", type=int, default=1024, help="Pieces of ROOT to time with (default 1024, about what build sends at once). Fewer is quicker and less exact.")
+    t.add_argument("--device", default="auto", help="auto, cpu, cuda, cuda:N or dml:N (default auto)")
     a = ap.parse_args()
     a.started = started
     if a.cmd == "build" and a.readers < 1:
@@ -355,10 +428,12 @@ def main(started=None):
         for flag, least in (("--seconds", 0), ("--max-tokens", 1), ("--token-budget", 0), ("--meter", 0)):
             if getattr(a, flag[2:].replace("-", "_")) < least:
                 ap.error(f"{flag} must be at least {least}")
+    if a.cmd == "tune" and a.chunks < 1:
+        ap.error("--chunks must be at least 1")
     if a.cmd == "build" and not a.token_budget:
         a.token_budget = default_budget(a.max_tokens)
     try:
-        {"build": build, "status": status}[a.cmd](a)
+        {"build": build, "status": status, "tune": tune}[a.cmd](a)
     except (OSError, ValueError) as exc:
         if not getattr(a, "changing", False):      # nothing indexed yet: a bad ROOT, INDEX or option
             ap.error(str(exc))

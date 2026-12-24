@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## 1.13.0
 
-No script changed.
-
+- **New: `index.py tune`** times three token limits and four budgets on your own project and names the fastest for this machine.
+- The guides again explain batch sizes, card memory, index budgets, `--threads`, `--readers`, `--meter`, `--card-timeout`, `--count`, `--ram-mb`, `--limit` and `--top`. The options always worked, but 1.9.0 dropped the pages' advice on them.
+- The full guide again shows how to run one reader without Bare Agents, how to size a packet in tokens and how to work in two passes.
+- The live directory page again covers working a lane in two grabs, checking from a second login and what the closing page holds.
 - 251 test files are now 16: one for each script and one for the rules they share. 17 tests that only checked other tests are gone.
 - The README and the benchmark page are shorter. Older entries here now link to their full lists of small fixes.
 

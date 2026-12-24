@@ -14,6 +14,9 @@ Start with the [short guide](../SKILL.md). From this skill folder use `python -I
 
 - Count, hash and check by script before any model reads. It costs no model reading and is often the answer. Give model readers only what is left.
 - Write one script that does the whole read, then look at the result once. Many small tool calls each pay for the whole context again.
+- Clear copies before any model reads. Hashing one tree of 135,609 files first cleared 28.7 of its 33.9 GB and left only 21 folders for models.
+- When an agent would open three or more files, a folder or a brief by hand, gather them first.
+- When many agents need the same lookup, run it once with one script and hand every agent the result as a file.
 - Avoid any search likely to run past two minutes. Whole-drive scans ran too long, and the index from `count.py` replaced them.
 - Extend an index already built rather than starting again. A second single-thread hash of 18 GB repeated `count.py`'s work.
 - Search live skill folders only. Archived `SKILL.md` copies flood searches (about 10,000 of about 13,225 on one disk).
@@ -79,12 +82,32 @@ Give the reader a packet instead of tools to search with. On the same 12 repair 
 
 Prefetch launches no reader. The chat that launches the readers runs these scripts. The readers get the packet in their prompt and need neither this skill nor a tool.
 
-If the task needs judgement, use `run_oneshot.py` from [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents). Ask the user for the model and the per-reader budget, then run `--plan` with both and show the user the plan. Launch a reader only after the user approves that plan. If Bare Agents is not installed, stop and ask the user.
+If the task needs judgement, use `run_oneshot.py` from [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents). Ask the user for the model and the per-reader budget, then run `--plan` with both and show the user the plan. Launch a reader only after the user approves that plan. If Bare Agents is not installed, ask the user whether to install it or use [the plain command](#without-bare-agents).
 
 - For a single packet, pass `--packet` and `--prompt-file`.
 - For a group of questions, leave out `--contract`, because the reader returns an array. For a single packet, check `run_oneshot.py --help` for whether `--contract` applies.
 
 When the answers come back, check the quotes with Prefetch's own `questions.py`. Run `python -I -B scripts/questions.py --help` from this skill folder to see its arguments. Drop any answer whose quote does not match and tell the user which ones. Launch a reader again only with the user's approval. A matching quote does not prove the interpretation.
+
+### Without Bare Agents
+
+When Bare Agents is not installed and the user approves the model and the spend, the Claude Code command line can run one reader. Join the instructions and the packet into `prompt.md`. Keep every flag: each keeps something out of the reader's context.
+
+```bash
+claude -p --model haiku --tools "" --disable-slash-commands --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources "" --system-prompt "You are a careful reader." --max-turns 1 --max-budget-usd 0.2 < prompt.md > answer.md
+```
+
+- In PowerShell 7.3 or later, pipe the prompt in: `Get-Content prompt.md -Raw | claude -p ... > answer.md`. Earlier versions strip the quotes, so use Git Bash there.
+- Nothing here checks the start load, records the cost or saves a cut-off answer. Bare Agents does all three.
+- With no command line, as in a claude.ai chat, read the packet in the chat.
+
+### Get more from a reader
+
+- **Size the packet in tokens, not megabytes.** Numbered code runs at about 2.4 bytes a token, and notes, tables and logs at about 1.7. Keep it under about 800,000 tokens for a model with a million-token window: about 2 MB of code or 1 MB of notes. In one run, 12 of 16 packets of notes at 2 MB were refused as too long.
+- **Haiku can find things in a big packet.** It found 99 of 100 planted markers in packets of 0.5 to 2.3 MB of code. For pulling a lot of reading together, prefer Sonnet.
+- **Work out the cost first** and put it in the plan.
+- **Cap the answer's length in words.** A reader that runs out of budget is paid for and saves nothing.
+- **Use two passes on a whole job.** The reader answers, a script runs the answer, and a second prompt carries what the script found.
 
 ## Keep a live project
 

@@ -1068,6 +1068,7 @@ def test_new_device_with_same_runtime_version_is_timed(tmp_path, monkeypatch):
         return {"cpu": 10.0, "cuda": 90.0}[device]
 
     monkeypatch.setattr(mp, "time_device", time_device)
+    monkeypatch.setattr(mp, "card_load", lambda: None)      # not this machine's own card, which may be busy now
     assert mp.fastest(None, "cls")[0] == "cpu"
     available.append("cuda")
     assert mp.fastest(None, "cls")[0] == "cuda"
