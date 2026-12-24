@@ -85,31 +85,31 @@ def card(tmp_path, monkeypatch, busy=0, speeds=None, saved=None):
     timed = []
     monkeypatch.setitem(sys.modules, "onnxruntime", types.SimpleNamespace(__version__="1"))
     monkeypatch.setattr(mp, "choice_files", lambda given: [tmp_path / mp.CHOICE_FILE])
-    monkeypatch.setattr(mp, "devices", lambda: ["cpu", "dml:0"])
-    monkeypatch.setattr(mp, "time_device", lambda given, d, pool: timed.append(d) or (speeds or {"cpu": 10.0, "dml:0": 90.0}).get(d))
+    monkeypatch.setattr(mp, "devices", lambda: ["cpu", "cuda"])
+    monkeypatch.setattr(mp, "time_device", lambda given, d, pool: timed.append(d) or (speeds or {"cpu": 10.0, "cuda": 90.0}).get(d))
     asked = []
     monkeypatch.setattr(mp, "card_load", lambda: asked.append(1) or busy)
     monkeypatch.setattr(mp, "load_seen", None)
     monkeypatch.delenv("PREFETCH_DEVICE", raising=False)
     timed_and_asked.append(asked)
     if saved:
-        (tmp_path / mp.CHOICE_FILE).write_text(json.dumps({"runtime": "1", "devices": ["cpu", "dml:0"], **saved}), encoding="utf-8")
+        (tmp_path / mp.CHOICE_FILE).write_text(json.dumps({"runtime": "1", "devices": ["cpu", "cuda"], **saved}), encoding="utf-8")
     return timed
 
 
 def test_a_busy_card_is_left_alone_and_the_run_says_so(tmp_path, monkeypatch, capsys):
-    timed = card(tmp_path, monkeypatch, busy=85, saved={"fastest": "dml:0"})
+    timed = card(tmp_path, monkeypatch, busy=85, saved={"fastest": "cuda"})
     assert mp.fastest("m", "cls")[0] == "cpu" and not timed
     said = capsys.readouterr().err
-    assert "85% busy" in said and "PREFETCH_DEVICE=dml:0" in said
-    assert json.loads((tmp_path / mp.CHOICE_FILE).read_text(encoding="utf-8"))["fastest"] == "dml:0"   # for this run only
+    assert "85% busy" in said and "PREFETCH_DEVICE=cuda" in said
+    assert json.loads((tmp_path / mp.CHOICE_FILE).read_text(encoding="utf-8"))["fastest"] == "cuda"   # for this run only
 
 
 def test_the_users_own_setting_wins_both_ways(tmp_path, monkeypatch, capsys):
-    card(tmp_path, monkeypatch, busy=85, saved={"fastest": "dml:0"})
-    monkeypatch.setenv("PREFETCH_DEVICE", "dml:0")
-    assert mp.fastest("m", "cls")[0] == "dml:0"
-    card(tmp_path, monkeypatch, busy=0, saved={"fastest": "dml:0"})
+    card(tmp_path, monkeypatch, busy=85, saved={"fastest": "cuda"})
+    monkeypatch.setenv("PREFETCH_DEVICE", "cuda")
+    assert mp.fastest("m", "cls")[0] == "cuda"
+    card(tmp_path, monkeypatch, busy=0, saved={"fastest": "cuda"})
     monkeypatch.setenv("PREFETCH_DEVICE", "cpu")
     assert mp.fastest("m", "cls")[0] == "cpu" and not timed_and_asked[-1]
     assert capsys.readouterr().err == ""
@@ -117,8 +117,8 @@ def test_the_users_own_setting_wins_both_ways(tmp_path, monkeypatch, capsys):
 
 def test_a_quiet_card_is_used(tmp_path, monkeypatch, capsys):
     for busy in (0, None):                                     # None: this machine cannot say
-        card(tmp_path, monkeypatch, busy=busy, saved={"fastest": "dml:0"})
-        assert mp.fastest("m", "cls")[0] == "dml:0"
+        card(tmp_path, monkeypatch, busy=busy, saved={"fastest": "cuda"})
+        assert mp.fastest("m", "cls")[0] == "cuda"
     assert capsys.readouterr().err == ""
 
 
@@ -129,14 +129,14 @@ def test_a_busy_card_is_not_timed_and_remembered_as_slow(tmp_path, monkeypatch):
 
 
 def test_the_row_of_a_packet_says_the_card_was_busy(tmp_path, monkeypatch, capsys):
-    card(tmp_path, monkeypatch, busy=85, saved={"fastest": "dml:0"})
+    card(tmp_path, monkeypatch, busy=85, saved={"fastest": "cuda"})
     monkeypatch.setattr(mp, "missing_parts", lambda given: [])
     monkeypatch.setattr(mp, "Embedder", lambda given, device, batch, pool: types.SimpleNamespace(device=device, fell_back=False))
     embedders, note = mp.load_models([("m", "cls"), ("m2", "cls")])
     assert [e.device for e in embedders] == ["cpu", "cpu"] and note.count("85% busy") == 1
     assert len(timed_and_asked[-1]) == 1                       # two models, one question to the card
-    embedders, note = mp.load_models([("m", "cls")], "dml:0")  # named: the user has decided
-    assert embedders[0].device == "dml:0" and note == ""
+    embedders, note = mp.load_models([("m", "cls")], "cuda")  # named: the user has decided
+    assert embedders[0].device == "cuda" and note == ""
 
 
 def test_one_reading_is_not_enough_to_call_a_card_busy(monkeypatch):
@@ -153,11 +153,11 @@ def test_a_card_that_failed_once_is_tried_again_the_next_day(tmp_path, monkeypat
     assert mp.fastest("m", "cls")[0] == "cpu" and not timed    # not on every run
     old = time.time() - 90_000
     os.utime(tmp_path / mp.CHOICE_FILE, (old, old))
-    assert mp.fastest("m", "cls")[0] == "dml:0" and "dml:0" in timed
+    assert mp.fastest("m", "cls")[0] == "cuda" and "cuda" in timed
 
 
 def test_a_processor_that_really_is_faster_is_not_timed_again(tmp_path, monkeypatch):
-    timed = card(tmp_path, monkeypatch, saved={"fastest": "cpu", "chunks_per_second": {"cpu": 90.0, "dml:0": 10.0}})
+    timed = card(tmp_path, monkeypatch, saved={"fastest": "cpu", "chunks_per_second": {"cpu": 90.0, "cuda": 10.0}})
     old = time.time() - 90_000
     os.utime(tmp_path / mp.CHOICE_FILE, (old, old))
     assert mp.fastest("m", "cls")[0] == "cpu" and not timed
