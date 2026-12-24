@@ -1,4 +1,5 @@
 """Tests for index.py. Offline."""
+import collections
 import concurrent.futures
 import contextlib
 import errno
@@ -1558,3 +1559,107 @@ def test_meter_lines_are_counted_at_all(tmp_path, monkeypatch):
     import time
     errors, _, lines = run_build(tmp_path, monkeypatch, 2, 0.01, lambda text: time.sleep(0.3) or [])
     assert errors == [] and lines > 2
+
+
+class TimedGpu:
+    """Stands in for the card: each call costs what `cost` says for its token limit and budget, on a clock of its own."""
+    clock, cost, made, asked = 0.0, None, [], 0
+
+    def __init__(self, model, device="auto", max_tokens=512, token_budget=8192):
+        TimedGpu.made.append((device, max_tokens, token_budget))
+        self.key, self.device, self.fixed = (max_tokens, token_budget), "dml:1" if device == "auto" else device, device != "cpu"
+
+    def embed(self, texts):
+        TimedGpu.asked = len(texts)
+        cost = TimedGpu.cost(*self.key)
+        if cost is None:
+            raise RuntimeError("887A0005 the card ran out\nof memory")
+        TimedGpu.clock += cost * len(texts)
+
+
+def run_tune(tmp_path, monkeypatch, capsys, cost, *more):
+    (tmp_path / "a.py").write_text("".join(f"x{i} = {i}\n" for i in range(200)), encoding="utf-8")
+    TimedGpu.clock, TimedGpu.cost, TimedGpu.made = 0.0, staticmethod(cost), []
+    monkeypatch.setattr(index.gpu, "Gpu", TimedGpu)
+    monkeypatch.setattr(index.gpu, "card_memory", lambda: (900, 8151))
+    monkeypatch.setattr(index.time, "perf_counter", lambda: TimedGpu.clock)
+    monkeypatch.setattr(sys, "argv", ["index.py", "tune", str(tmp_path), "--model", "m", *more])
+    index.main()
+    out = capsys.readouterr().out
+    return json.loads(out[out.index("\n{") + 1:])
+
+
+def test_tune_names_the_fastest_budget_for_each_token_limit(tmp_path, monkeypatch, capsys):
+    got = run_tune(tmp_path, monkeypatch, capsys, lambda limit, budget: limit * (1 if budget == 16384 else 2) / 1000)
+    assert got["fastest"] == {"128": 16384, "256": 16384, "512": 16384}
+    assert got["default"] == {"128": 4096, "256": 4096, "512": 8192}
+    assert got["worth_setting"] == ["128", "256", "512"] and got["device"] == "dml:1" and got["chunks"] == 7
+    assert len(got["rows"]) == 12 and got["rows"][0] == {"max_tokens": 128, "token_budget": 4096, "chunks_per_second": 3.9, "card_mb": 900}
+
+
+def test_tune_says_to_leave_the_default_when_nothing_beats_it_by_much(tmp_path, monkeypatch, capsys):
+    got = run_tune(tmp_path, monkeypatch, capsys, lambda limit, budget: 1.0 if budget == index.default_budget(limit) else 0.96)
+    assert got["worth_setting"] == []           # 4% is within what two runs of one setting differ by
+
+
+def test_tune_carries_on_past_a_setting_the_card_cannot_hold(tmp_path, monkeypatch, capsys):
+    got = run_tune(tmp_path, monkeypatch, capsys, lambda limit, budget: None if budget == 32768 else 1.0)
+    failed = [r for r in got["rows"] if "error" in r]
+    assert [r["token_budget"] for r in failed] == [32768] * 3 and "\n" not in failed[0]["error"]
+    assert 32768 not in got["fastest"].values()
+
+
+def test_tune_counts_the_better_of_two_passes_so_a_slow_start_never_picks_the_setting(tmp_path, monkeypatch, capsys):
+    """The first call on a card compiles, and another program can take the card for a moment: either once named the wrong budget."""
+    whole = collections.Counter()                        # passes over every text, for each setting
+
+    def cost(limit, budget):
+        whole[limit, budget] += TimedGpu.asked == 7       # a pass over part of the texts leaves shapes to compile later
+        own = budget == index.default_budget(limit)
+        return 9.0 if own and whole[limit, budget] < 2 or not own and whole[limit, budget] == 2 else 1.0
+
+    got = run_tune(tmp_path, monkeypatch, capsys, cost)
+    assert got["worth_setting"] == [] and {r["chunks_per_second"] for r in got["rows"]} == {1.0}
+
+
+def test_tune_writes_nothing_and_chooses_the_device_once(tmp_path, monkeypatch, capsys):
+    before = sorted(p.name for p in tmp_path.iterdir())
+    run_tune(tmp_path, monkeypatch, capsys, lambda limit, budget: 1.0)
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted({*before, "a.py"})
+    assert [d for d, *_ in TimedGpu.made] == ["auto"] + ["dml:1"] * 12
+
+
+def test_tune_tries_small_budgets_on_the_processor_where_small_batches_can_win(tmp_path, monkeypatch, capsys):
+    got = run_tune(tmp_path, monkeypatch, capsys, lambda limit, budget: 1.0 if budget == 512 else 3.0, "--device", "cpu")
+    assert got["device"] == "cpu" and got["fastest"] == {"128": 512, "256": 512, "512": 512}
+    assert {d for d, *_ in TimedGpu.made} == {"cpu"}
+
+
+def test_tune_reads_a_spread_of_the_project_and_no_more_than_it_needs(tmp_path, monkeypatch, capsys):
+    """It used to read every file of a big tree and then time only the first ones by name."""
+    for i in range(60):
+        (tmp_path / f"f{i:02}.py").write_text(f"x = {i}\n", encoding="utf-8")
+    read, real = [], index.mp.read_text_file
+    monkeypatch.setattr(index.mp, "read_text_file", lambda p: read.append(Path(p).name) or real(p))
+    got = run_tune(tmp_path, monkeypatch, capsys, lambda limit, budget: 1.0, "--chunks", "8")
+    assert got["chunks"] == 8 and len(read) <= 8 and max(read) > "f30.py"
+
+
+@pytest.mark.parametrize("fault", [ValueError("not a model folder"), ImportError("no onnxruntime"), OSError("no such file")])
+def test_tune_stops_at_once_when_the_model_or_the_install_is_wrong(tmp_path, monkeypatch, capsys, fault):
+    def cost(limit, budget):
+        raise fault
+
+    with pytest.raises((SystemExit, ImportError)):
+        run_tune(tmp_path, monkeypatch, capsys, cost)
+    assert len(TimedGpu.made) <= 2              # not once for every setting
+
+
+def test_tune_refuses_a_folder_with_no_text_and_a_run_where_nothing_worked(tmp_path, monkeypatch, capsys):
+    with pytest.raises(SystemExit) as nothing_worked:
+        run_tune(tmp_path, monkeypatch, capsys, lambda limit, budget: None)
+    assert nothing_worked.value.code == 1
+    (tmp_path / "a.py").unlink()
+    with pytest.raises(SystemExit) as no_text:
+        index.main()
+    assert no_text.value.code == 2 and "no text" in capsys.readouterr().err

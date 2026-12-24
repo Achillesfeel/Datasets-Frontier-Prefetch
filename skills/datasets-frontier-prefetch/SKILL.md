@@ -43,6 +43,7 @@ You judge the size of the job. If a slice turns out to touch more, fetch again w
   - Add `--live-index LANE/index` to the `meaning_packet.py` command and leave out `--keywords-only`, `--model-dir`, `--device`, `--batch` and `--vector-cache`. The holder uses its own model, so the command is refused with any of them.
   - Close it with `lane.py close` when the last search is done. That frees the RAM.
 - Use `bridge.py confirm` to re-read the cited file on disk. The search index can miss edits preserving both size and modified time. A holder is the process `lane.py open` starts. One left running since before an upgrade of this skill still runs the old code, so restart it before relying on its confirmations: run `lane.py close`, then `lane.py open` on a new lane directory. If another chat opened it, ask the user first.
+- Before a long index on a new machine, time it with [`index.py tune`](references/live-directory.md#tune-the-index).
 - Use [local Git](references/local-git.md) for commit subjects in a clone.
 - Batch three or more [GitHub reads](references/github-reads.md) with `prefetch.py`. Run the batch directly. If every row fails, stop and run `gh auth status` to check for a login error before retrying.
 

@@ -25,6 +25,8 @@ python -I -B scripts/meaning_packet.py --root PROJECT --report REPORTS/one.md --
 - Open the file named in `out` and confirm that it shows relevant code. A weak match can still return `ok`.
 - Find the larger packet in `PACKETS-trial/wide`.
 
+Keep each report well below `--max-bytes`. The packet holds the report too, and needs room for the code.
+
 Broaden to a folder of reports once that packet shows the function or symbol the report asks about. If it does not, add a symbol name or a word from the code to the report and rerun in a new folder. The project is indexed once for all the reports in a run, so pass related reports together.
 
 ~~~bash
@@ -34,6 +36,8 @@ python -I -B scripts/meaning_packet.py --code-first --root PROJECT --reports-dir
 - Use `--code-first` for implementation questions only. It skips common tests, prose and configuration files.
 - Leave it off when you want docs, settings or tests.
 - A packet shows each source line once, with or without `--code-first`.
+- The project is searched in chunks of 40 lines, each starting 30 lines after the last. A model reads only the first 512 tokens of a chunk, and the packet still shows all 40 lines.
+- Data files (`.json`, `.jsonl`, `.csv`, `.tsv` and logs) and files over 400,000 bytes are never searched.
 - Use a new, empty output folder for every run. A failed report never writes a new main packet, which is the packet outside `wide`. In a reused folder, an older packet can stay in its place and look current.
 
 ## Handle a failed row
@@ -95,9 +99,34 @@ python -I -B scripts/meaning_packet.py --root PROJECT --report REPORTS/one.md --
 - With `auto`, a run leaves an NVIDIA card alone while another program keeps it 40% busy or more, such as a game. It uses the processor, and says so in `note`. To decide yourself in every script, set `PREFETCH_DEVICE` to the card's name, such as `dml:1`, or to `cpu`. A holder asks again each time it loads the model. On other cards the load is not known, so name `cpu` yourself. A sleeping card can take about a second to answer.
 - A card that failed is tried again after a day. `--probe` tries it now.
 - Let `--device auto` choose by timing. A laptop often lists its built-in graphics chip (`dml:0`) before its real card (`dml:1`).
-- On a graphics card, start at `--batch low`. The largest batch was the slowest at every length, and filling the card's memory stalled it. Keep the card's memory under about three quarters full.
+- On a graphics card, leave `--batch` at `middle`, its default, or go lower. The largest batch was the slowest at every length, and filling the card's memory stalled it. Keep the card's memory under about three quarters full.
 - Repeat `--model-dir` to merge several models. Add `@mean` to a folder whose model needs mean pooling.
 - Missing parts cause a keyword fallback with a `note`, not a failed row. So does a model that fails while it runs, for example when the card runs out of memory.
+
+### Tune it for your machine
+
+`--batch` takes `low`, `middle` or `upper` (8, 16 or 32), or a number. It counts rows of 512 tokens, so 16 is 8,192 tokens a call. Shorter text is padded only to the next of 64, 128, 256 or 512 tokens, and more of it goes in one call.
+
+One laptop with an 8 GB card gave these. Yours will differ. `--probe` finds the fastest device. It does not compare batch sizes. To do that, run [`index.py tune`](live-directory.md#tune-the-index) and read its 512-token rows: budgets of 4,096, 8,192 and 16,384 are `low`, `middle` and `upper`.
+
+| Setting | What was loaded | Card memory | Speed |
+|---|---|---|---|
+| `low` to `middle` | One small model | about 1 GB | 95 chunks a second, against 10 on the processor |
+| `middle` | One larger code model | about 1.7 GB | 33 a second, against 1.1 on the processor |
+| `upper` | Three models | 6.3 GB | Ran well. Twice that filled the card and stalled it |
+
+- **On a graphics card, small batches win.** `low` was the fastest for chunks of up to 128 and 256 tokens. At 512 tokens, the length packets use, `middle` beat it, and it is the default.
+- **On the processor it is not the same.** In one run on chunks of up to 128 tokens, with other work going on, `--batch 1` was the fastest at 47 chunks a second. Sizes 4, 8 and 32 gave 8.8, 9.9 and 17.9. Time both ends before a long run.
+- **Use the card for meaning work**, such as matching drafts to the docs they belong to: 226 reports against 6,163 chunks took 3 minutes. Counting and hashing are limited by the disk, so the card does not help there.
+
+What `--probe` prints:
+
+| Key | Meaning |
+|---|---|
+| `missing` | What stands between this machine and meaning ranking. Empty means it can run |
+| `will_use` | Each model folder a run will merge, or `keywords only`. One name means one model, even if you expected two |
+| `chunks_per_second` | The speed of every device that works |
+| `fastest` | What `--device auto` will use. It is saved beside the model |
 
 ### Finding local models
 
@@ -109,7 +138,7 @@ The script looks for a model in this order:
 
 Separate search roots with `;` on Windows or `:` on Linux, as in PATH.
 
-The script can use BGE small and Jina code together. Check the probe’s `will_use` field.
+The script merges `bge-small-en-v1.5` and `jina-embeddings-v2-base-code` when it finds both, without being asked. If only one is there it uses that one and does not warn you, so check the probe's `will_use` field after you move or clean up model folders.
 
 ### Reuse vectors between runs
 
@@ -131,7 +160,16 @@ One measured example: 54 real bugs, the reports stripped of every file name, 24,
 | Keywords and two models merged | 47 of 54 | 45 |
 | The same, 60,000-byte packet | 51 of 54 | |
 
-Alone, bge-small placed 41 and jina code 38. The two merged gave the best result measured, and two small models fit in 8 GB of card memory.
+Those are from version 1.3. On 24 December 2026 the same 54 reports were run again, on a rebuilt copy of the code they came from. Compare these rows with each other, not with the table above.
+
+| Ranking, 24,000-byte packets | Without `--code-first` | With it |
+|---|---:|---:|
+| Keywords | 37 of 54 | 48 of 54 |
+| Keywords and one small model | 44 of 54 | 49 of 54 |
+
+So for a bug in the code, `--code-first` did more than a model did. Two models with `--code-first` have not been measured.
+
+In the first run, bge-small alone placed 41 and jina code 38. The two merged gave the best result measured, and two small models fit in 8 GB of card memory.
 
 Readers almost never guessed: 2 wrong answers in 270. When the code was not in the packet they said so, which is what makes a second pass work. Ask for that in your own steps: end with `ANSWER: path:line` or `ANSWER: not in packet`. [Grouped questions](#grouped-questions) use `needs_context` for the same purpose.
 
