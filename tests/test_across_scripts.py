@@ -161,7 +161,7 @@ def test_the_row_of_a_packet_says_the_card_was_busy(tmp_path, monkeypatch, capsy
     embedders, note = mp.load_models([("m", "cls"), ("m2", "cls")])
     assert [e.device for e in embedders] == ["cpu", "cpu"] and note.count("85% busy") == 1
     assert len(timed_and_asked[-1]) == 1                       # two models, one question to the card
-    embedders, note = mp.load_models([("m", "cls")], "cuda")  # named: the user has decided
+    embedders, note = mp.load_models([("m", "cls")], "cuda")  # named: that device is used as given
     assert embedders[0].device == "cuda" and note == ""
 
 

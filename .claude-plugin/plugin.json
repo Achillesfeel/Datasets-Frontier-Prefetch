@@ -1,7 +1,7 @@
 {
   "name": "datasets-frontier-prefetch",
   "displayName": "Datasets-Frontier-Prefetch",
-  "version": "1.13.0",
+  "version": "1.13.1",
   "description": "Fetch what a job needs before it starts: the code, who uses it, its tests, docs and history. Pack files or plain questions with line numbers and check quotes against current source. With an optional local model and its runtime, keep a project in RAM for repeat lookups. It launches no agents.",
   "author": {
     "name": "Datasets Frontier"

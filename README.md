@@ -110,4 +110,4 @@ python -m pytest -q -rs tests
 
 There is one test file for each script and one for the rules they share. They work offline. `-rs` lists each skipped test and why, such as a check that needs Linux.
 
-**1.13.0** · [Skill](skills/datasets-frontier-prefetch/SKILL.md) · [Full guide](skills/datasets-frontier-prefetch/references/full-guide.md) · [Changelog](CHANGELOG.md) · [MIT licence](LICENSE)
+**1.13.1** · [Skill](skills/datasets-frontier-prefetch/SKILL.md) · [Full guide](skills/datasets-frontier-prefetch/references/full-guide.md) · [Changelog](CHANGELOG.md) · [MIT licence](LICENSE)

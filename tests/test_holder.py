@@ -2090,7 +2090,7 @@ class LoadAnswerTests(unittest.TestCase):
         h.vec = np.ones((1, 4), dtype=np.float32)
 
     def test_a_report_larger_than_the_limit_is_flagged_and_uses_no_card(self):
-        """the packet came back over the limit with nothing to say so. Refusing or cutting it is the owner's choice."""
+        """the packet came back over the limit with nothing to say so. It is flagged as over the limit, and no card is used."""
         self.h.embed = mock.Mock(side_effect=fake_embed)
         out = self.h.ask("the log says " + "x" * 5000, 1000)
         self.assertGreater(len(out["packet"].encode("utf-8")), 1000)

@@ -1187,8 +1187,12 @@ def close_lane(a, info):
             silent = ask_holder(a.lane, "/stop", {}) is None
             if (silent and live and has_ended(live.get("pid"), note) and has_ended(keeper, written)
                     and note.is_file()):                  # looked at again: a holder that removed it on its way out did stop
-                return say({"error": "the holder has already ended but left LIVE.json behind; lane remains open. Remove "
-                                     f"{note} and close again"}, EXIT_FAILED)
+                try:                                  # its own notice only: another holder may have started since
+                    if (read_live(a.lane) or {}).get("pid") == live["pid"]:
+                        note.unlink(missing_ok=True)
+                except (OSError, ValueError) as exc:
+                    return say({"error": f"the holder has already ended but {note} could not be removed: {exc}; lane remains open. "
+                                         "Remove it and close again"}, EXIT_FAILED)
             end = time.monotonic() + STOP_WAIT
             while note.is_file() and time.monotonic() < end:
                 time.sleep(0.05)

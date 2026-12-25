@@ -38,11 +38,11 @@ You judge the size of the job. If a slice turns out to touch more, fetch again w
 - Count a big tree with `count.py build`, then `count.py report`. See [live directory](references/live-directory.md) for the arguments. The report also says which files have a copy. While it prints `unverified` or a `still to hash` above 0, report copy status as unverified.
 - For repeat searches, use a lane. Read [live directory](references/live-directory.md) first.
   - Run `lane.py open` to open a reusable index kept in memory (RAM). The index and the GPU are local and free, so no approval is needed.
-  - Keep one lane per tree. Give its `LANE/index` path to every chat that searches the tree, because each extra copy takes RAM.
+  - Keep one lane per tree, unless another chat's holder is out of date (see `bridge.py confirm` below). Give its `LANE/index` path to every chat that searches the tree, because each extra copy takes RAM.
   - Run `lane.py status`. Use the index only when `held` is true and `live` is true. With `held` false the lane has a count only.
   - Add `--live-index LANE/index` to the `meaning_packet.py` command and leave out `--keywords-only`, `--model-dir`, `--device`, `--batch` and `--vector-cache`. The holder uses its own model, so the command is refused with any of them.
   - Close it with `lane.py close` when the last search is done. That frees the RAM.
-- Use `bridge.py confirm` to re-read the cited file on disk. The search index can miss edits preserving both size and modified time. A holder is the process `lane.py open` starts. One left running since before an upgrade of this skill still runs the old code, so restart it before relying on its confirmations: run `lane.py close`, then `lane.py open` on a new lane directory. If another chat opened it, ask the user first.
+- Use `bridge.py confirm` to re-read the cited file on disk. The search index can miss edits preserving both size and modified time. A holder is the process `lane.py open` starts. One left running since before an upgrade of this skill still runs the old code, so restart it before relying on its confirmations: run `lane.py close`, then `lane.py open` on a new lane directory. If another chat opened it, leave it running, open a new lane directory of your own and say that the old one is out of date.
 - Before a long index on a new machine, time it with [`index.py tune`](references/live-directory.md#tune-the-index).
 - Use [local Git](references/local-git.md) for commit subjects in a clone.
 - Batch three or more [GitHub reads](references/github-reads.md) with `prefetch.py`. Run the batch directly. If every row fails, stop and run `gh auth status` to check for a login error before retrying.
@@ -77,7 +77,7 @@ For `meaning_packet.py`:
 - Use `workflow.py` from a copy of [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents) already installed on this machine. If there is none, stop and ask the user to install it. It calls `job_packet.py` automatically, so leave `job_packet.py` to it for this job.
 - For a small, targeted change use its `build-review` or `read-write` pair. Name the packet from `packet.py --for slice` in the job's `context` key, so both agents see the callers and tests. For a bigger job use `--for job` and one of its longer recipes.
 - Run `plan` first. Execution needs explicit approval for data, model and spend.
-- Proposals go to a new folder. Applying one needs separate approval.
+- Proposals go to a new folder. Apply one without asking when the user asked for the change to be made, the check passes and it can be undone, as in a clean Git tree. Otherwise ask first, and always ask when it touches client or private data. Then say what changed.
 - Use only checks the user named or that already exist in the project unchanged by the proposal. A check that executes the proposed code runs in a copy outside the project. If you cannot do that, stop and ask the user.
 
 ## Check
