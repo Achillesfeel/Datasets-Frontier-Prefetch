@@ -34,6 +34,16 @@ python -I -B benchmarks/questions.py ../prefetch-input --model MODEL
 
 `--device` applies to cold runs only. Use a name that `python -I -B skills/datasets-frontier-prefetch/scripts/meaning_packet.py --probe --model-dir MODEL` lists under `chunks_per_second`.
 
+## Replay your own commits
+
+[`replay.py`](replay.py) measures `packet.py` on past commits. It names one line a commit changed, builds the packet from the commit before, and counts how many of the other files that commit touched are in it. It starts no agents and needs no network.
+
+```sh
+python -B benchmarks/replay.py skills/datasets-frontier-prefetch/scripts/packet.py replay.json PATH_TO_YOUR_CLONE --args=--for,job
+```
+
+Your clone is only read: the replay happens in a temporary copy. Read `files needed` and `in packet`. To compare two versions, run the second with `--same-as replay.json`.
+
 ## What the numbers cover
 
 - [Observed runs](observations.json): Windows, Python 3.12, BGE small English v1.5, DirectML and a GeForce RTX 5050. Other projects and machines will differ.

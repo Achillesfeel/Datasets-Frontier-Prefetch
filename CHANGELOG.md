@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.13.2
+
+- New benchmark: `benchmarks/replay.py` replays past commits of your own and counts how many of the files each one touched were in the packet. It starts no agents.
+- A test now checks every local link in the guides. No link was broken. No script in the skill changed.
+
 ## 1.13.1
 
 - **Behaviour change:** `lane.py close` clears the `LIVE.json` of a holder it can confirm has ended, and closes the lane. It used to stop with exit 7 and ask for the file to be removed by hand. It checks that the file is still the ended holder's before it removes it. Close a lane on the computer that opened it.
