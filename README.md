@@ -108,6 +108,6 @@ python -m pip install pytest numpy
 python -m pytest -q -rs tests
 ```
 
-There is one test file for each script and one for the rules they share. They work offline. `-rs` lists each skipped test and why, such as a check that needs Linux.
+There is one test file for each script, and one each for shared rules, the replay benchmark and the links in the guides. They work offline. `-rs` lists each skipped test and why, such as a check that needs Linux.
 
-**1.13.1** · [Skill](skills/datasets-frontier-prefetch/SKILL.md) · [Full guide](skills/datasets-frontier-prefetch/references/full-guide.md) · [Changelog](CHANGELOG.md) · [MIT licence](LICENSE)
+**1.13.2** · [Skill](skills/datasets-frontier-prefetch/SKILL.md) · [Full guide](skills/datasets-frontier-prefetch/references/full-guide.md) · [Changelog](CHANGELOG.md) · [MIT licence](LICENSE)
