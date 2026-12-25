@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.13.1
+
+- **Behaviour change:** `lane.py close` clears the `LIVE.json` of a holder it can confirm has ended, and closes the lane. It used to stop with exit 7 and ask for the file to be removed by hand. It checks that the file is still the ended holder's before it removes it. Close a lane on the computer that opened it.
+- The skill page says when a checked patch may be applied without asking: the user asked for the change to be made, the check passes, it can be undone and it touches no client or private data.
+- When another chat's holder is out of date, the guides say to open a lane of your own and leave that one running.
+- When something is missing from the repository a task names, the GitHub guide says to report that and then look in the owner's public repositories and any private one the task covers.
+
 ## 1.13.0
 
 - **New: `index.py tune`** times three token limits and four budgets on your own project and names the fastest for this machine.

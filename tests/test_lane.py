@@ -434,17 +434,42 @@ class Close(Base):
         self.assertEqual(run("close", self.lane)[0], lane.EXIT_STATE)
         self.assertFalse(self.page.exists())
 
-    def test_a_dead_holder_is_reported_at_once_and_its_notice_stays(self):
+    def test_a_dead_holder_is_seen_at_once_and_its_notice_is_cleared(self):
         self.held(ended_pid(), {"root": str(self.root), "pid": ended_pid(), "port": 9, "token": "t"})
         with patch.object(lane, "ask_holder", return_value=None), patch.object(lane, "STOP_WAIT", 3):
             t = time.monotonic()
             code, out = run("close", self.lane)
         self.assertLess(time.monotonic() - t, 2)
-        self.assertEqual(code, lane.EXIT_FAILED)      # as the guide says: the owner removes a stale notice
+        self.assertEqual((code, out["state"], out["holder_stopped"]), (0, "closed", True))
+        self.assertFalse(self.note.exists())
+
+    def test_a_dead_holders_notice_that_cannot_be_removed_is_named(self):
+        self.held(ended_pid(), {"root": str(self.root), "pid": ended_pid(), "port": 9, "token": "t"})
+        real = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path.name == "LIVE.json":
+                raise PermissionError(13, "in use")
+            return real(path, *args, **kwargs)
+
+        with patch.object(lane, "ask_holder", return_value=None), patch.object(Path, "unlink", unlink):
+            code, out = run("close", self.lane)
+        self.assertEqual(code, lane.EXIT_FAILED)
         self.assertIn("already ended", out["error"])
-        self.assertTrue(self.note.exists())
-        self.note.unlink()
-        self.assertEqual(run("close", self.lane)[0], 0)
+        self.assertIn("LIVE.json", out["error"])
+        self.assertEqual(self.state(), "open")
+
+    def test_a_notice_written_by_a_new_holder_meanwhile_is_never_removed(self):
+        self.held(ended_pid(), {"root": str(self.root), "pid": ended_pid(), "port": 9, "token": "t"})
+        fresh = self.child()
+
+        def ask(*args):                               # another chat starts a holder while this close is running
+            self.note.write_text(json.dumps({"root": str(self.root), "pid": fresh.pid}), encoding="utf-8")
+
+        with patch.object(lane, "ask_holder", side_effect=ask), patch.object(lane, "STOP_WAIT", 0.2):
+            code, _ = run("close", self.lane)
+        self.assertEqual(code, lane.EXIT_FAILED)
+        self.assertEqual(json.loads(self.note.read_text(encoding="utf-8"))["pid"], fresh.pid)
 
     def test_a_silent_holder_that_still_runs_is_not_called_ended(self):
         proc = self.child()

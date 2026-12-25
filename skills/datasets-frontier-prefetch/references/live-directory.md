@@ -113,7 +113,7 @@ After you upgrade the skill, restart any holder that is still running. For a lan
 
 ## GPU and reservation
 
-- Keep one lane per tree and share its `LANE/index` path. Each extra lane holds its own copy of the index in RAM.
+- Keep one lane per tree and share its `LANE/index` path, unless another chat's holder is out of date: then open your own and leave that one running. Each extra lane holds its own copy of the index in RAM.
 - The holder loads the model at start, then frees the GPU after 30 idle seconds. The index stays in RAM.
 - The next packet, `ask` or new chunk reloads the model on demand.
 - In `status`, `holder.card` names the device and `holder.card_held` shows whether the model is loaded.
@@ -208,7 +208,7 @@ python -I -B scripts/lane.py compare checked-a.tsv checked-b.tsv
 - `compare` exits 0 for agreement and 6 for a difference.
 - `compare` matches rows by path and line. All quotations at a location count, including repeated ones. Different wording, verdicts or exact-line flags produce a difference. The order of rows and the checker used do not matter.
 
-Only the chat that owns the lane runs `close`. The script does not check who runs it.
+Only the chat that owns the lane runs `close`, on the computer that opened it: from another one a running holder looks ended. The script does not check either.
 
 ```bash
 python -I -B scripts/lane.py close LANE
@@ -241,7 +241,7 @@ These numbers are from one tree of 320,000 files and 12 GB on one laptop, measur
 - **Exit 4 from `lane.py`.** The folder has no `LANE.json`, or the file is damaged.
 - **Exit 7 from `open`.** The count failed, or `LANE.json` could not be written. Read `error`, then `count.log`.
 - **Exit 7 from `check`.** The output file could not be written. The results are still in the printed JSON.
-- **Exit 7 from `close`.** The lane stays open. Read `error`. The closing page (`LANE/CLOSE.md`, or the `--page` path) could not be written, `LANE/index/LIVE.json` is damaged or the holder has not stopped. Remove `LIVE.json` only when `close` names it, or when you have confirmed that the holder's process has ended. Then close again.
+- **Exit 7 from `close`.** The lane stays open. Read `error`. The closing page (`LANE/CLOSE.md`, or the `--page` path) could not be written, `LANE/index/LIVE.json` is damaged or the holder has not stopped. `close` clears the `LIVE.json` of a holder that it can confirm has ended. Remove the file yourself only when `close` names it and you have confirmed that the holder's process has ended. Then close again.
 - **Exit 2, 3 or 4 from `bridge.py`.** Exit 2 means bad usage, including too many arguments: quote any text with spaces, because a quote the shell split up is refused. Exit 2 also means an `--out` file could not be written. Exit 3 means no live holder answers, or `LIVE.json` is broken or the reply is not whole JSON. Exit 3 with `"live": true, "busy": true` means the holder is still working and did not answer in time: ask again and keep to the one holder. Exit 4 means the holder refused the request or gave an answer the bridge cannot read.
 - **Packages seem missing.** `-I` ignores user-site packages. Use a Python environment that contains the optional parts.
 
