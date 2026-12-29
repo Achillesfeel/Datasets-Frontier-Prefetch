@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.14.1
+
+- The skill page: a checked patch that deletes a file now waits for the user's yes, even when the user asked for the change and the check passes. Cameron, 29 Dec 2026: small edits while building are the agent's call; deleting never is.
+
 ## 1.14.0
 
 - **Behaviour change:** `lane.py close --page` refuses a page inside the project, and refuses to replace any file that is not an earlier closing page of the same project. It used to write over whatever was there. A lane that is itself inside the project keeps its `CLOSE.md`. A file that comes or changes at the page's place while the holder is stopping is refused after the stop, and the lane stays open.
