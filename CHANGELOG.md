@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.15.0
+
+The checks found after 1.14.0 (merged 28 Dec 2026, reviewed for dangerous absolutes on 29 Dec: none found; each change narrows what the scripts may do).
+
+- `lane.py open` and `close` hold `open.lock`; a lane reopened meanwhile, or a folder that cannot be locked, is refused.
+- `lane.py status`, `check` and `changed` ask only this lane's own holder (same root, same open word); `status` gains `notice`. `open` counts its holder as ready only when the notice is this open's own.
+- `packet.py` replaces or removes `NAME.wide.md` only when its second line names this packet. `--missing-from` widens only from a `needs_context` answer whose run passed, or one a person wrote strictly.
+- `holder.py` clears only its own old notice drafts.
+- `questions.py check` picks each batch's answer by its receipt and verifies the prompt, name, bytes and digest.
+- `bridge.live_lock` is a plain function, so Bare Agents can load `bridge.py` in-process.
+- Fixes for other Windows spellings of a file, paths compared as text, CRLF companions, damaged old receipts, packet names typed in another case, and four slow paths. Wording repairs across the guides.
+
 ## 1.14.1
 
 - The skill page: a checked patch that deletes a file now waits for the user's yes, even when the user asked for the change and the check passes. Cameron, 29 Dec 2026: small edits while building are the agent's call; deleting never is.
