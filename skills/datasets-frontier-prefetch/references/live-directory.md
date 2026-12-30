@@ -113,7 +113,7 @@ After you upgrade the skill, restart any holder that is still running. For a lan
 
 ## GPU and reservation
 
-- Keep one lane per tree and share its `LANE/index` path, unless another chat's holder is out of date: then open your own and leave that one running. Each extra lane holds its own copy of the index in RAM.
+- Coordinate with the owner before reusing a lane. A second copy consumes more RAM. Give `LANE/index` only to readers with the same access to the source. Only the owner should close the holder unless the user explicitly assigns that job.
 - The holder loads the model at start, then frees the GPU after 30 idle seconds. The index stays in RAM.
 - The next packet, `ask` or new chunk reloads the model on demand.
 - In `status`, `holder.card` names the device and `holder.card_held` shows whether the model is loaded.

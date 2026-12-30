@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.15.2
+
+- Resolve Claude Code resources from the active skill folder. Separate one-shot receipt checks, grouped retries and checked patch workflows. Keep the receipt clarification from #25.
+- Document private lane ownership and the difference between a saved index, a live holder and a confirmed source line. The retrieval algorithms are unchanged.
+- Add the [development history](docs/HISTORY.md) and routes to the shared data and offline checks.
+
 ## 1.15.1
 
 - The guide explains when to use a runner answer for one wider packet. Keep the answer in its run folder and check the latest matching receipt for a successful run and an accepted `needs_context` contract.

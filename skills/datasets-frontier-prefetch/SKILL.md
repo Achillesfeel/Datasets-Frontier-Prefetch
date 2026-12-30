@@ -5,27 +5,27 @@ description: "Fetch everything a job will need before work starts, in one comman
 
 # Prefetch
 
-Fetch first, then work. A mention of this skill approves no launch, spending, sharing or edits.
+Choose the smallest useful set of evidence. Preparing it alone grants no authority to launch workers, spend, share files or edit the project.
 
-Why: a tool-using chat pays for its whole context again on every turn, so a job costs its turns times its context. Reading done by a script first costs no turns.
+Claude Code supplies the skill directory as `${CLAUDE_SKILL_DIR}`. Resolve `scripts/` and `references/` there. If the variable is unavailable, use the directory containing this SKILL.md. The target project and private output folder are separate paths.
 
 ## Fetch for every step at once
 
-Before the first edit, think through the steps you can already see coming: fix it, test it, try to break it, check the history, correct the docs, write it up. Fetch for all of them now, so the work never stops to go looking.
+Gather the related code, tests and history you expect to need together. Check the result for gaps before opening more files.
 
 ```sh
-python -I -B "scripts/packet.py" --root project --brief "WORK/brief.md" --out "WORK/PREFETCH.md" --for job
+python -I -B "${CLAUDE_SKILL_DIR}/scripts/packet.py" --root "PROJECT" --brief "WORK/brief.md" --out "WORK/PREFETCH.md" --for job
 ```
 
-- Run it from this skill folder. `project` is the full path of the project and `WORK` a private folder outside it.
+- Substitute the full path of the skill folder when running this manually. `PROJECT` is the absolute project path and `WORK` is a private directory outside it.
 - The brief is a line or two in plain words. Name a `path:line` or a function if you know one: it makes the biggest difference. If you know neither, say what goes wrong, in the code's own words where you can, and the code is searched for.
 - `--for job` fetches the whole function, who uses it, what it calls and reads, the same lines in other files, its tests, the files that change with it, the docs that mention it, its history and how changes are written up here.
 - `--for slice` is for a small, targeted change that needs only a builder and a reviewer. It leaves out docs, history and write-up.
 - It looks two weeks back and widens only until it finds a change to that code. Its row says how far it looked.
 - Read `PREFETCH.md`, then start. `PREFETCH.wide.md` is there when anything had to be left out. If the row has a `note`, the file at that name is not shown to be this packet's wider packet (for example one an earlier version wrote): do not read it as this packet's. Open a file only for what both lack.
-- When an agent answers `needs_context`, run it once more with `--missing-from ANSWER.md`, the answer as its run saved it. What the agent asked for is added. An answer whose last run failed, or a recovered object that run did not accept, is refused. An edit after the run is caught when the run recorded the answer's digest; for an older run only its name, and its length where recorded, are compared, and a matching length proves nothing about the content.
+- For a single job or slice, a structured `needs_context` reply can supply `--missing-from ANSWER.md`. Use the answer saved by the run. Check the receipt and any recorded digest. A matching name or length alone cannot confirm an older answer. Keep [grouped retries](references/meaning-packets.md#grouped-questions) separate.
 
-You judge the size of the job. If a slice turns out to touch more, fetch again with `--for job`. It takes about a second. [What it finds and misses](references/packets.md#everything-a-job-needs)
+If a slice misses related work, try `--for job`. [What it finds and misses](references/packets.md#everything-a-job-needs)
 
 ## Choose
 
@@ -37,15 +37,15 @@ You judge the size of the job. If a slice turns out to touch more, fetch again w
 - Survey a folder with [`folder_packet.py`](references/full-guide.md#folder-packet).
 - Count a big tree with `count.py build`, then `count.py report`. See [live directory](references/live-directory.md) for the arguments. The report also says which files have a copy. While it prints `unverified` or a `still to hash` above 0, report copy status as unverified.
 - For repeat searches, use a lane. Read [live directory](references/live-directory.md) first.
-  - Run `lane.py open` to open a reusable index kept in memory (RAM). The index and the GPU are local and free, so no approval is needed.
-  - Keep one lane per tree, unless another chat's holder is out of date (see `bridge.py confirm` below). Give its `LANE/index` path to every chat that searches the tree, because each extra copy takes RAM.
+  - Within the agreed scope, `lane.py open` stores the index outside the project and starts a separate process. Its use of disk, RAM and GPU memory can outlast the reader.
+  - Reuse a lane where the owner, authorised readers, source and version agree. Distinguish a request to stop an index build or finish a measurement from a request to release the holder.
   - Run `lane.py status`. Use the index only when `held` is true and `live` is true. With `held` false the lane has a count only.
   - Add `--live-index LANE/index` to the `meaning_packet.py` command and leave out `--keywords-only`, `--model-dir`, `--device`, `--batch` and `--vector-cache`. The holder uses its own model, so the command is refused with any of them.
-  - Close it with `lane.py close` when the last search is done. That frees the RAM.
-- Use `bridge.py confirm` to re-read the cited file on disk. The search index can miss edits preserving both size and modified time. A holder is the process `lane.py open` starts. One left running since before an upgrade of this skill still runs the old code, so restart it before relying on its confirmations: run `lane.py close`, then `lane.py open` on a new lane directory. If `close` exits 3 and names an earlier version, follow the steps it gives. If another chat opened it, leave it running, open a new lane directory of your own and say that the old one is out of date.
+  - Close a lane you own at the agreed end of use. When asked to keep it warm for another batch, leave it open and report its status.
+- `bridge.py confirm` re-reads a cited file. Search may miss same-size edits with unchanged timestamps. A running holder retains its old code after an upgrade. Follow the [owner and restart procedure](references/live-directory.md). Leave another owner’s holder running.
 - Before a long index on a new machine, time it with [`index.py tune`](references/live-directory.md#tune-the-index).
 - Use [local Git](references/local-git.md) for commit subjects in a clone.
-- Batch three or more [GitHub reads](references/github-reads.md) with `prefetch.py`. Run the batch directly. If every row fails, stop and run `gh auth status` to check for a login error before retrying.
+- Batch [independent GitHub reads](references/github-reads.md) with `prefetch.py` when useful. Check row failures before retrying. Keep sign-in decisions with the user.
 
 ## Run
 
@@ -67,14 +67,14 @@ For `meaning_packet.py`:
 - Each `reports/NAME.md` gives `packets/NAME.md` and `packets/wide/NAME.md`.
 - Read `packets/NAME.md` first. Use the wide packet only when evidence is missing.
 - It searches by meaning on the graphics card (GPU) and by keywords, then merges the two. `--device auto` is the default. It times each device once and uses the fastest.
-- Run heavy text ranking on the GPU, not the processor (CPU). Tests show it 9 to 27 times faster.
+- Compare device speeds for the workload. On one laptop a small model processed 95 chunks/s on the GPU and 10 on the CPU. See [device measurements](references/meaning-packets.md).
 - While another program keeps an NVIDIA card busy, such as a game, a run leaves the card alone, uses the processor and says so in `note`. Set `PREFETCH_DEVICE=dml:1` (the name it gives) to use the card anyway, or `cpu` to stay off it.
 - Check `ran_on` in the output. With no GPU it uses the processor. With no local model it uses keywords alone and says so in `note`.
 - Add `--keywords-only` for a few quick questions about a small tree, where loading the model takes longer than the search.
 
 ## Produce a checked patch
 
-- Use `workflow.py` from a copy of [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents) already installed on this machine. If there is none, stop and ask the user to install it. It calls `job_packet.py` automatically, so leave `job_packet.py` to it for this job.
+- For checked workflows, use [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents). Its installed command is `/datasets-frontier-bare-agents:datasets-frontier-bare-agents`. Set the job’s `prefetch` field to the resolved absolute path of `${CLAUDE_SKILL_DIR}/scripts/job_packet.py` from this Prefetch skill. The workflow calls that script itself.
 - For a small, targeted change use its `build-review` or `read-write` pair. Name the packet from `packet.py --for slice` in the job's `context` key, so both agents see the callers and tests. For a bigger job use `--for job` and one of its longer recipes.
 - Run `plan` first. Execution needs explicit approval for data, model and spend.
 - Proposals go to a new folder. Apply one without asking when the user asked for the change to be made, the check passes and it can be undone, as in a clean Git tree. Otherwise ask first, and always ask when it deletes a file or touches client or private data. Then say what changed.
