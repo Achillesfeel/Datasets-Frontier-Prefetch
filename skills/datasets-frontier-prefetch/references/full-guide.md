@@ -30,7 +30,7 @@ python -I -B "scripts/packet.py" --root "<project>" --brief "<job>/BRIEF.md" --o
 - Use `--for slice` for a small, targeted change and `--for job` when the work also has to check the history, correct the docs and be written up.
 - The brief may name a line, a function or nothing. [What each one fetches](packets.md#everything-a-job-needs)
 - Give the packet to an agent in its prompt, or to a [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents) workflow in its `context` key.
-- When an agent says something is missing, build one more with `--missing-from ANSWER.md`. Stop there.
+- For a reader’s `needs_context` response, build one wider packet with `--missing-from NAME.answer.md`. Keep the answer in its run folder. The latest matching `results.jsonl` receipt must show a successful run and an accepted `needs_context` contract. The [second-pass rules](packets.md#everything-a-job-needs) cover standalone human answers, recovered answers and older receipts.
 
 ## Meaning packet
 
