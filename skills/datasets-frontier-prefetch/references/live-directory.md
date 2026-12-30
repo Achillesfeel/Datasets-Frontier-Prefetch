@@ -257,7 +257,7 @@ These numbers are from one tree of 320,000 files and 12 GB on one laptop, measur
 ## Limits
 
 - **Modified times.** Search, `changed`, refresh and `lines` can miss a same-size edit that keeps the original modification time. Use `confirm` or read the file directly to check a finding.
-- **Age.** `find` and `ask` answer from the last refresh, at most `--every` seconds old (60 by default). `confirm` reads the file now.
+- **Age.** `find` and `ask` read the index. `--every` sets the wait between automatic refresh attempts, with 60 seconds for a lane and 300 for a standalone holder by default. Zero disables automatic refresh. A slow or failed refresh can leave older results. Check the last successful refresh and any keeper error. Use `confirm` for a current line on disk.
 - **Re-indexing.** For a new snapshot, close the lane and open one in a fresh directory. Reopening the same lane can reuse the old record. Confirmation alone never rewrites search results.
 - **Hashes.** Count hashes are reused when size and time match. They describe the last count, not the file now.
 - **Root label.** `ROOT.sha256` hashes the resolved root path, not the contents. Moving the root requires a new index.

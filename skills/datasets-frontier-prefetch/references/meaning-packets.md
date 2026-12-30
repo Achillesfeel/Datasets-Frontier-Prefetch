@@ -196,7 +196,7 @@ Use a fresh job and its own `JOB/out` for a grouped launch. Check it before movi
 How `check` finds each batch's answer in `JOB/out/results.jsonl`:
 
 - **Identified receipts.** A launcher may provide `packet_path`, `run_id`, `prompt_sha256`, `answer_name`, `answer_sha256` and `answer_bytes`. The newest matching attempt must have succeeded. The checker compares the prompt and answer to the recorded values and rejects conflicting identities. A partial or mixed record can be invalid. Choose this route by fields present, never by version alone.
-- **Name-based receipts.** Bare Agents 2.8.11 emits `packet`, `answer` and `run_id` without the prompt and answer digests. The grouped check requires exactly one matching success and a successful last attempt. It rejects conflicting packet locations or multiple candidate answers. It checks the packed inputs and any cited lines, but cannot establish the original answer bytes. The separate single-answer `--missing-from` route checks length when recorded. A same-length edit can still go undetected.
+- **Name-based receipts.** The Bare Agents 2.8.11 and 2.8.12 one-shot launchers emit `packet`, `answer` and `run_id` without the prompt and answer digests. The grouped check requires exactly one matching success and a successful last attempt. It rejects conflicting packet locations or multiple candidate answers. It checks the packed inputs and any cited lines, but cannot establish the original answer bytes. The separate single-answer `--missing-from` route checks length when recorded. A same-length edit can still go undetected.
 
 Fix failed rows first, because `pack` cannot see missing packets. Keep each job inside one project and permission boundary.
 
@@ -213,7 +213,7 @@ python -I -B scripts/questions.py pack PACKETS JOB --size 4
 Check the answers with the same `--root` you gave `meaning_packet.py`. The cited paths are relative to it.
 
 ~~~bash
-python -I -B scripts/questions.py check PACKETS JOB --root PROJECT > checked.json
+python -I -B scripts/questions.py check "PACKETS" "JOB" --root "PROJECT" > "JOB/checked.json"
 ~~~
 
 - `quote_checked` means the quote matches the packet and the current file. You still judge the conclusion.
@@ -225,14 +225,14 @@ python -I -B scripts/questions.py check PACKETS JOB --root PROJECT > checked.jso
 Prepare one second pass if any rows say `needs_context`.
 
 ~~~bash
-python -I -B scripts/questions.py pack PACKETS/wide SECOND --retry checked.json
+python -I -B scripts/questions.py pack "PACKETS/wide" "SECOND" --retry "JOB/checked.json"
 ~~~
 
-- Save `checked.json` as UTF-8 with or without a byte order mark, or as UTF-16 with a byte order mark.
+- The check output can include source paths, quotes and answers. Keep both reports in their respective private job folders and use fresh output names. Save as UTF-8 with or without a byte order mark, or UTF-16 with a byte order mark.
 - Run the launcher's free `--plan` for `SECOND` and check that the existing approval and remaining allowance cover it. If they do, launch it the same way as `JOB`: `--prompt-file SECOND/steps.txt --packets-dir SECOND/in --out-dir SECOND/out`. If they do not, stop and ask the user.
 
 ~~~bash
-python -I -B scripts/questions.py check PACKETS/wide SECOND --root PROJECT > checked-second.json
+python -I -B scripts/questions.py check "PACKETS/wide" "SECOND" --root "PROJECT" > "SECOND/checked.json"
 ~~~
 
 Stop after the second pass. `--retry` skips `invalid` rows, so recover those and any remaining questions directly. Search the project for a symbol from the report, open the source file and confirm the answer there.
