@@ -92,7 +92,7 @@ python -I -B skills/datasets-frontier-prefetch/scripts/lane.py open skills/datas
 python -I -B skills/datasets-frontier-prefetch/scripts/lane.py status ../demo-lane
 ```
 
-`open` can exit 0 without an index in RAM, so check the status. Search only when `held` and `live` are both true. If either is false, inspect the status and use the keyword search above. Close only the lane you manage. `why_not_held` gives the reason.
+`open` can exit 0 with only a count. Search the index when both `held` and `live` are true. If neither is true, read `why_not_held`. If they disagree, inspect `notice` and confirm ownership before acting. The keyword search above works without a holder.
 
 ```sh
 python -I -B skills/datasets-frontier-prefetch/scripts/meaning_packet.py --root skills/datasets-frontier-prefetch/scripts --live-index ../demo-lane/index --report benchmarks/question.md --out-dir ../live-packets --code-first
