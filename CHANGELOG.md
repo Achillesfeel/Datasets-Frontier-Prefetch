@@ -6,6 +6,10 @@
 - Document private lane ownership and the difference between a saved index, a live holder and a confirmed source line. The retrieval algorithms are unchanged.
 - Add the [development history](docs/HISTORY.md) and routes to the shared data and offline checks.
 
+## 1.15.1
+
+- The guide explains when to use a runner answer for one wider packet. Keep the answer in its run folder and check the latest matching receipt for a successful run and an accepted `needs_context` contract.
+
 ## 1.15.0
 
 The checks found after 1.14.0 (merged 28 Dec 2026, reviewed for dangerous absolutes on 29 Dec: none found; each change narrows what the scripts may do).

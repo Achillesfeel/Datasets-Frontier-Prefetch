@@ -91,6 +91,8 @@ The documentation lagged behind the code. Version 1.12.1 brought the two routes 
 
 ## The handoff in 1.15.2
 
+[Standalone 1.15.1](https://github.com/Achillesfeel/Datasets-Frontier-Prefetch/commit/ec7c4420eb1a49365255b76be6f8085dc2d57692) recorded the recovered single-answer receipt rule in release #26. Version 1.15.2 keeps that work alongside the paired changes.
+
 The [paired repository](https://github.com/Achillesfeel/Datasets-Frontier-Agent-Workflows/blob/84c41325d40e154b2d7dc6414cae38fa00d1628d/docs/architecture.md#source-history) took Prefetch 1.15.0 from `c1da3da`. The standalone guide then gained a [receipt rule at 4e1a97c](https://github.com/Achillesfeel/Datasets-Frontier-Prefetch/blob/4e1a97cbebcc33b3330c36c8a63980920d55d9c5/skills/datasets-frontier-prefetch/references/full-guide.md#L30-L33). Version 1.15.2 brings that rule together with the [Claude Code paths](https://github.com/Achillesfeel/Datasets-Frontier-Agent-Workflows/blob/84c41325d40e154b2d7dc6414cae38fa00d1628d/plugins/prefetch/skills/datasets-frontier-prefetch/SKILL.md#L10-L26) and separates two kinds of second pass.
 
 - **One job or slice.** A reader can request missing evidence with a structured `needs_context` reply. Keep a runner’s answer in its original folder. For that answer, use `--missing-from` once if the latest matching receipt in `results.jsonl` records success and an accepted contract. Check the recorded digest when present. An older receipt with only a name and byte count cannot establish that the text is unchanged. [Standalone human replies and recovered answers](https://github.com/Achillesfeel/Datasets-Frontier-Prefetch/blob/4e1a97cbebcc33b3330c36c8a63980920d55d9c5/skills/datasets-frontier-prefetch/references/packets.md#L76) have separate checks.
