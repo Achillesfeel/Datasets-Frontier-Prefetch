@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.15.2
+
+- Resolve Claude Code resources from the active skill folder. Separate one-shot receipt checks, grouped retries and checked patch workflows. Keep the receipt clarification from #25.
+- Document private lane ownership and the difference between a saved index, a live holder and a confirmed source line. The retrieval algorithms are unchanged.
+- Add the [development history](docs/HISTORY.md) and routes to the shared data and offline checks.
+
 ## 1.15.0
 
 The checks found after 1.14.0 (merged 28 Dec 2026, reviewed for dangerous absolutes on 29 Dec: none found; each change narrows what the scripts may do).
