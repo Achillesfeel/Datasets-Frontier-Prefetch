@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.15.3
+
+- Keep grouped check output in the private job folder. Clarify refresh timing and the limits of the historical reader comparison.
+
 ## 1.15.2
 
 - Resolve Claude Code resources from the active skill folder. Separate one-shot receipt checks, grouped retries and checked patch workflows. Keep the receipt clarification from #25.
