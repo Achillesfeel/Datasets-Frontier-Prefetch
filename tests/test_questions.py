@@ -1131,14 +1131,48 @@ class WhichReceiptRouteCheckUsed(ReceiptsThatNameTheirInput):
     def test_without_digests_the_same_edit_passes_and_check_says_it_went_by_name(self):
         row = {k: v for k, v in self.row().items() if k in ("packet", "answer", "ok", "run_id", "answer_bytes")}   # as 2.8.12 wrote
         self.save(row)
-        answer = Path(row["answer"])
-        answer.write_bytes(answer.read_bytes().replace(b"300", b"900"))
         said = io.StringIO()
         with contextlib.redirect_stderr(said):
-            result, _ = q.check(self.args)
-        self.assertNotIn("was changed", json.dumps(result["results"]))             # the edit is not seen: the old gap, kept readable
+            result, code = q.check(self.args)
+        self.assertEqual((code, [r["status"] for r in result["results"]]), (0, ["quote_checked", "needs_context"]))   # still readable
+        answer = Path(row["answer"])
+        answer.write_bytes(answer.read_bytes().replace(b"Max is 300", b"Max is 900"))   # same length, another answer
+        with contextlib.redirect_stderr(said):
+            result, code = q.check(self.args)
+        self.assertEqual((code, [(r["status"], r.get("answer")) for r in result["results"]]),
+                         (0, [("quote_checked", "Max is 900"), ("needs_context", None)]))   # the edit is not seen: the old gap
         self.assertTrue(result["receipts"].startswith("name only"), result["receipts"])
         self.assertIn("matched by name only", said.getvalue())
+
+    def test_one_batch_run_again_by_a_newer_launcher_leaves_the_other_batches_readable(self):
+        """A job begun under 2.8.12 has one batch run again under 2.8.13 into the same out folder. The new row must not
+        send the untouched batch down the digest route, where its paid answer would read as invalid."""
+        a = self.args
+        a.job, a.size = a.job.parent / "two batches", 1
+        self.assertEqual(q.pack(a)[0]["packets"], 2)
+        out = a.job / "out"
+        out.mkdir()
+        steps = (a.job / "steps.txt").read_bytes()
+        rows = []
+        for stem, reply, new in (("batch-0001", self.first, False), ("batch-0002", self.next, True)):
+            packed = a.job / "in" / (stem + ".md")
+            data = json.dumps([reply]).encode("utf-8")
+            (out / (stem + ".answer.md")).write_bytes(data)
+            row = {"packet": str(packed), "answer": str(out / (stem + ".answer.md")), "ok": True, "run_id": stem, "answer_bytes": len(data)}
+            if new:
+                row |= {"packet_path": str(packed.resolve()), "answer_name": stem + ".answer.md",
+                        "prompt_sha256": q.prompt_digest(steps, packed.read_bytes()), "answer_sha256": hashlib.sha256(data).hexdigest()}
+            rows.append(row)
+        (out / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()):
+            result, code = q.check(a)
+        self.assertEqual((code, [r["status"] for r in result["results"]]), (0, ["quote_checked", "needs_context"]), result)
+        self.assertTrue(result["receipts"].startswith("mixed: 1 batch(es) by digests and 1 by name only"), result["receipts"])
+        answer = out / "batch-0002.answer.md"                                     # the newer batch is still held to its digest
+        answer.write_bytes(answer.read_bytes().replace(b"needs_context", b"needs_c0ntext"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            result, code = q.check(a)
+        self.assertEqual((code, [r["status"] for r in result["results"]]), (1, ["quote_checked", "invalid"]))
 
 
 for name in [n for n in vars(ReceiptsThatNameTheirInput) if n.startswith("test_")]:

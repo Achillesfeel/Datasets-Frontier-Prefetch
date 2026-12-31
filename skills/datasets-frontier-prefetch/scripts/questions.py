@@ -593,9 +593,20 @@ def check(args):
     # A launcher that records which input each receipt is about is judged by that, for every batch. One that does not
     # (Bare Agents 2.8.12 and earlier) is judged as before, by the answer's name. Which one is settled first, so each
     # route looks through the receipts once and the other route's work is not done at all.
-    identified = any(isinstance(launch, dict) and any(key in launch for key in NEW_RECEIPT) for launch in launches)
+    # The route is chosen for each batch. A batch that any such receipt is about, by its full path's name or by a file
+    # name it gives, is judged by those receipts alone. A batch with none of them keeps the route it always had, so a
+    # job begun with an earlier launcher is still readable after one batch is run again with a newer one.
+    modern = [isinstance(launch, dict) and any(key in launch for key in NEW_RECEIPT) for launch in launches]
+    identified = any(modern)
     receipts = Receipts(launches) if identified else None
-    legacy = None if identified else by_answer_name(args.job, launches)
+    told = set()
+    for launch, new in zip(launches, modern):
+        if new:
+            told |= {stem.casefold() for stem in batches_named(launch)}
+            path = launch.get("packet_path")
+            if isinstance(path, str) and basename(path).casefold().endswith(".md"):
+                told.add(basename(path)[:-3].casefold())
+    legacy, by_digest, by_name = None, 0, 0           # the name route's receipts are looked through once, if a batch needs them
     numbered = None                                   # listed once, when the first batch needs it
     try:                                              # read once, for every batch: each check of the steps uses these bytes
         steps_raw, steps_error = read_raw(args.job, "steps.txt"), None
@@ -606,9 +617,13 @@ def check(args):
             if steps_error is not None:
                 raise steps_error
             batch_raw = read_raw(args.job / "in", stem + ".md")     # once: the prompt digest and the manifest check use it
-            if identified:
+            if stem.casefold() in told:
+                by_digest += 1
                 answer = named_answer(args.job, stem, receipts, prompt_digest(steps_raw, batch_raw))
             else:
+                by_name += 1
+                if legacy is None:
+                    legacy = by_answer_name(args.job, [launch for launch, new in zip(launches, modern) if not new])
                 if numbered is None:
                     numbered = numbered_stems(answers)
                 answer = legacy_answer(answers, stem, legacy, numbered)
@@ -626,10 +641,15 @@ def check(args):
             rows.append({"packet": task["packet"], **result})
     counts = {s: sum(r["status"] == s for r in rows) for s in STATUSES}
     # Said in the result and on standard error, so a check that could not verify the answers' bytes never reads as one that did.
-    how = ("digests: each answer was matched to its run by the prompt and answer digests in its receipt" if identified else
-           "name only: these receipts record no prompt or answer digest, so an answer changed after its run is not "
-           "detected. Bare Agents 2.8.13 and later record them")
-    if not identified:
+    weak = ("these receipts record no prompt or answer digest, so an answer changed after its run is not detected. "
+            "Bare Agents 2.8.13 and later record them")
+    if not by_name:
+        how = "digests: an answer is accepted only when the prompt and answer digests in its receipt match"
+    elif not by_digest:
+        how = f"name only: {weak}"
+    else:
+        how = f"mixed: {by_digest} batch(es) by digests and {by_name} by name only. For the name-only ones, {weak}"
+    if by_name:
         print(f"questions.py check: receipts matched by {how}", file=sys.stderr)
     return ({"counts": counts, "receipts": how, "results": rows},
             1 if not rows or counts["invalid"] or counts["non_code_citation"] else 0)

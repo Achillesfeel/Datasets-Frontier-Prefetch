@@ -2494,7 +2494,11 @@ def test_every_python_the_skill_starts_is_told_to_write_no_bytecode(tmp_path, mo
     scripts = Path(holder.__file__).resolve().parent
     found = []
     for path in sorted([*scripts.glob("*.py"), *(scripts.parents[2] / "benchmarks").glob("*.py")]):
-        for start in re.finditer(r"\[\s*sys\.executable\s*,([^\]]{0,120})", path.read_text(encoding="utf-8")):
+        text = path.read_text(encoding="utf-8")
+        starts = list(re.finditer(r"\[\s*sys\.executable\s*,([^\]]{0,120})", text))
+        # Every use of the interpreter is such a list, so none can start a child some other way and escape this test.
+        assert len(starts) == text.count("sys.executable"), f"{path.name}: sys.executable is used outside a [sys.executable, ...] list"
+        for start in starts:
             found.append(path.name)
             assert '"-B"' in start[1] or '"-c"' in start[1], f"{path.name}: {start[0][:80]}"
     assert len(found) >= 4, found
