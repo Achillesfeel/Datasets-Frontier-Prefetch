@@ -1393,4 +1393,4 @@ class HolderSpaceTests(unittest.TestCase):
         argv = ["holder.py", "keep", str(self.root), index, "--model", model, "--every", "0"]
         with mock.patch.object(sys, "argv", argv), mock.patch("subprocess.run", fake_run), mock.patch("builtins.print"):
             holder.main()
-        self.assertEqual(seen[0][3:], ["start", str(self.root), index, "--model", model, "--every", "0"])
+        self.assertEqual(seen[0][seen[0].index("start"):], ["start", str(self.root), index, "--model", model, "--every", "0"])
