@@ -2,7 +2,7 @@
 
 ## 1.15.4
 
-- `questions.py check` says how it matched the answers. `receipts` in its result starts with `digests` or `name only`, and `name only` is also printed on standard error. Bare Agents 2.8.13 is the first release that writes the digests. Earlier receipts are read as before.
+- `questions.py check` says how it matched the answers. `receipts` in its result starts with `digests`, `name only` or `mixed`, and the last two are also printed on standard error. The route is now chosen for each batch, so a job begun with an earlier launcher stays readable after one batch is run again with Bare Agents 2.8.13. Bare Agents 2.8.13 is the first release that writes the digests. Earlier receipts are read as before. **Behaviour to know:** receipts from Bare Agents 2.8.13 name the folder the run used, so `check` refuses a job folder that was moved or copied after its run. Run `check` before moving a job folder.
 - `holder.py keep` starts its worker with `-B`, so a held lane no longer writes `__pycache__` into the skill folder.
 - The guides carry again what the 1.15.2 rewrite dropped: fetch first, then work, and why; run heavy text ranking on the GPU; opening a lane needs no approval; keep one lane per tree and open your own when another chat's holder is out of date; stop and check the login when every GitHub row fails; drop an answer whose quote does not match; stop after one wider packet; ask the user to install Bare Agents when it is missing.
 - The skill page says to give a one-shot run a folder that holds only packets, because the brief and the wider packet sit beside `PREFETCH.md`.
