@@ -13,8 +13,8 @@ Start with the [short guide](../SKILL.md). From this skill folder use `python -I
 ## Script first
 
 - Count, hash and check by script before any model reads. It costs no model reading and is often the answer. Give model readers only what is left.
-- Batch independent reads when possible. Each extra model turn can add context and latency.
-- Deduplicate the reading list by content. In one tree of 135,609 files this excluded 28.7 of 33.9 GB from the read and left 21 folders for readers. Leave the original files in place.
+- Write one script that does the whole read, then look at the result once. Many small tool calls each pay for the whole context again.
+- Deduplicate the reading list by content before any model reads. In one tree of 135,609 files this excluded 28.7 of 33.9 GB from the read and left 21 folders for readers. Leave the original files in place.
 - When an agent would open three or more files, a folder or a brief by hand, gather them first.
 - When many agents need the same lookup, run it once with one script and hand every agent the result as a file.
 - Avoid any search likely to run past two minutes. Whole-drive scans ran too long, and the index from `count.py` replaced them.
@@ -30,7 +30,7 @@ python -I -B "scripts/packet.py" --root "<project>" --brief "<job>/BRIEF.md" --o
 - Use `--for slice` for a small, targeted change and `--for job` when the work also has to check the history, correct the docs and be written up.
 - The brief may name a line, a function or nothing. [What each one fetches](packets.md#everything-a-job-needs)
 - Give the packet to an agent in its prompt, or to a [Bare Agents](https://github.com/Achillesfeel/Datasets-Frontier-Bare-Agents) workflow in its `context` key.
-- Build one wider packet for a `needs_context` answer with `--missing-from NAME.answer.md`. For a runner-produced answer, keep it in its run folder and use it only if the latest matching `results.jsonl` receipt shows a successful run and an accepted contract. The [second-pass rules](packets.md#everything-a-job-needs) cover standalone human answers, recovered answers and older receipts.
+- Build one wider packet for a `needs_context` answer with `--missing-from NAME.answer.md`. Stop there. For a runner-produced answer, keep it in its run folder and use it only if the latest matching `results.jsonl` receipt shows a successful run and an accepted contract. The [second-pass rules](packets.md#everything-a-job-needs) cover standalone human answers, recovered answers and older receipts.
 
 ## Meaning packet
 
@@ -78,7 +78,7 @@ When you give a folder packet to [another AI reader](#ask-a-reader), add this li
 
 ## Ask a reader
 
-Give the reader a packet instead of tools to search with. On the same 12 repair jobs, Sonnet passed 58% from a 24,000-byte search packet at 2.5 US cents a run. As an agent that searched for itself it passed 50% at 2.3 to 2.9 times the cost, not counting a memory file those agents carried. With the exact code in the packet it passed 65% at 1.9 US cents. The report names twelve jobs but omits the attempt count per condition. The percentages are historical estimates and the gaps could be chance.
+Give the reader a packet instead of tools to search with. On the same 12 repair jobs, Sonnet passed 58% from a 24,000-byte search packet at 2.5 US cents a run. As an agent that searched for itself it passed 50% at 2.3 to 2.9 times the cost, not counting a memory file those agents carried. The agent costs more because it re-reads its context at every step. With the exact code in the packet it passed 65% at 1.9 US cents, so a narrower packet is worth the effort. The report names twelve jobs but omits the attempt count per condition. The percentages are historical estimates and the gaps could be chance.
 
 Prefetch launches no reader. The chat that launches the readers runs these scripts. The readers get the packet in their prompt and need neither this skill nor a tool.
 
@@ -87,7 +87,7 @@ If the task needs judgement, use `run_oneshot.py` from [Bare Agents](https://git
 - **One packet.** Use `--packet` with `--prompt-file`. For a single structured reply use `--contract`. Check the cited lines against the packet and current source. A job or slice can take the saved `needs_context` reply via `--missing-from`.
 - **Grouped questions.** Use [`questions.py pack`](meaning-packets.md#grouped-questions) on the meaning packets. Omit `--contract` because the group returns an array. Keep the manifest and `JOB/out/results.jsonl`. Run `questions.py check PACKETS JOB --root PROJECT`. Use `--retry` with the checked result for a second group.
 
-A matching quote can still support a mistaken conclusion. Recheck the behaviour. Confirm any second model call fits the agreed scope and remaining budget.
+Drop any answer whose quote does not match and tell the user which ones. A matching quote can still support a mistaken conclusion. Recheck the behaviour. Launch a reader again only with the user's approval: a plan they approved that names the second pass and its allowance counts, and anything beyond it needs a new yes.
 
 ### Without Bare Agents
 
@@ -111,7 +111,7 @@ claude -p --model haiku --tools "" --disable-slash-commands --strict-mcp-config 
 
 ## Keep a live project
 
-1. Within the agreed scope, `lane.py open` writes a saved index in a [private folder](#safety) and starts a separate holder. Record the owner, location and expected lifetime. Reuse a lane when the owner permits access and the tree and version match. Check `lane.py status` for both `held` and `live`. A count alone cannot answer a semantic query.
+1. Within the agreed scope, `lane.py open` writes a saved index in a [private folder](#safety) and starts a separate holder. Tell the user where the lane is, and record the owner, location and expected lifetime. If the tree already has an open lane you may use, share that one. Reuse a lane when the owner permits access and the tree and version match. Check `lane.py status` for both `held` and `live`. A count alone cannot answer a semantic query.
 2. Ask `meaning_packet.py` for both widths or query `bridge.py` for a known line.
 3. Run `lane.py changed` and `lane.py check` before using a finding. A current holder re-reads the file for confirmation. Search and change lists still depend on size and modified time. Use a finding only when `check` marks it `CONFIRMED` and `changed` does not list its file. Otherwise open that file and confirm the finding there first.
 4. When the work that needed the lane is finished, run `lane.py close` on the lane you opened and on no other, unless the user asked to keep it open. Continue only when the output shows `state` `closed`. Without that the lane is still open, so show the user that output. An `error` beside `state` `closed` means the lane closed but the project could not be compared: show the user that too, and do not close it again. When the error says the holder has not stopped yet, check `lane.py status` and close your lane again only once the holder has gone. Read the closing page and report the added, changed and deleted files you did not expect.

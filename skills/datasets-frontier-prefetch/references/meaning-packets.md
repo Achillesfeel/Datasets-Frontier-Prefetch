@@ -191,12 +191,14 @@ python -I -B scripts/meaning_packet.py --live-index LANE/index --root PROJECT --
 
 Keep the generated inputs, steps and receipts together. The checker rejects changed inputs or steps and mismatched packet names.
 
-Use a fresh job and its own `JOB/out` for a grouped launch. Check it before moving files. Keep completed answers. For an authorised retry, make a new job for the unfinished questions only. Use `--retry` for checked rows that request more context. Never copy an existing `out` folder into the new job. Prefetch 1.14.0 and earlier can accept a stale answer from a reused folder.
+Use a fresh job and its own `JOB/out` for a grouped launch. Run `check` before you move or archive a job folder: with receipts that record their input, it refuses a folder that was moved or copied, because the receipts name the folder the run used. Keep completed answers. For an authorised retry, make a new job for the unfinished questions only. Use `--retry` for checked rows that request more context. Never copy an existing `out` folder into the new job. Prefetch 1.14.0 and earlier can accept a stale answer from a reused folder.
 
 How `check` finds each batch's answer in `JOB/out/results.jsonl`:
 
-- **Identified receipts.** A launcher may provide `packet_path`, `run_id`, `prompt_sha256`, `answer_name`, `answer_sha256` and `answer_bytes`. The newest matching attempt must have succeeded. The checker compares the prompt and answer to the recorded values and rejects conflicting identities. A partial or mixed record can be invalid. Choose this route by fields present, never by version alone.
-- **Name-based receipts.** The Bare Agents 2.8.11 and 2.8.12 one-shot launchers emit `packet`, `answer` and `run_id` without the prompt and answer digests. The grouped check requires exactly one matching success and a successful last attempt. It rejects conflicting packet locations or multiple candidate answers. It checks the packed inputs and any cited lines, but cannot establish the original answer bytes. The separate single-answer `--missing-from` route checks length when recorded. A same-length edit can still go undetected.
+- **Identified receipts.** Bare Agents 2.8.13 and later write `packet_path`, `run_id`, `prompt_sha256`, `answer_name`, `answer_sha256` and `answer_bytes`. The newest matching attempt must have succeeded. The checker compares the prompt and answer to the recorded values and rejects conflicting identities. Anything that cannot be tied to one attempt is `invalid`, a partial or mixed record included. Choose this route by fields present, never by version alone.
+- **Name-based receipts.** Bare Agents 2.8.12 and earlier wrote `packet`, `answer` and `run_id` without the prompt and answer digests. Such a receipt cannot show that the prompt or the answer is the one that was sent and written. The grouped check requires exactly one matching success and a successful last attempt. It rejects conflicting packet locations or multiple candidate answers. It checks the packed inputs and any cited lines, but cannot establish the original answer bytes. The separate single-answer `--missing-from` route checks length when recorded. A same-length edit can still go undetected.
+
+`check` says which route it used. `receipts` in its result starts with `digests` or with `name only`, and `name only` is also printed on standard error. Treat a `name only` result as weaker evidence and keep to one launch per job folder.
 
 Fix failed rows first, because `pack` cannot see missing packets. Keep each job inside one project and permission boundary.
 
