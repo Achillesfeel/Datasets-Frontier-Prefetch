@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -2477,3 +2478,23 @@ def test_only_a_holders_own_old_drafts_are_cleared_beside_the_notice(tmp_path):
     gone = sorted((e.name, e.age) for e in entries if e.gone)
     print("PROOF_REACHED", flush=True)
     assert gone == sorted((n, age) for n in ("LIVE.json.tmp", "LIVE.json.0123abcd.tmp", "LIVE.json.fedcba98.tmp") for age in (61, 3600))
+
+
+# `keep` started its worker without -B. lane.py starts `keep` with -B, but that does not carry over to a child, so
+# every held lane left scripts/__pycache__ in the skill folder: an installed plugin or a public checkout.
+def test_every_python_the_skill_starts_is_told_to_write_no_bytecode(tmp_path, monkeypatch):
+    import subprocess as real_subprocess
+    started = []
+    monkeypatch.setattr(real_subprocess, "run", lambda cmd, **kw: started.append(cmd) or types.SimpleNamespace(returncode=0))
+    monkeypatch.setattr(holder, "check_start", lambda child: None)
+    monkeypatch.setattr(sys, "argv", ["holder.py", "keep", str(tmp_path), str(tmp_path / "index"), "--model", "m"])
+    holder.main()
+    assert len(started) == 1 and "-B" in started[0][:started[0].index("start")], started
+
+    scripts = Path(holder.__file__).resolve().parent
+    found = []
+    for path in sorted([*scripts.glob("*.py"), *(scripts.parents[2] / "benchmarks").glob("*.py")]):
+        for start in re.finditer(r"\[\s*sys\.executable\s*,([^\]]{0,120})", path.read_text(encoding="utf-8")):
+            found.append(path.name)
+            assert '"-B"' in start[1] or '"-c"' in start[1], f"{path.name}: {start[0][:80]}"
+    assert len(found) >= 4, found

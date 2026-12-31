@@ -1098,7 +1098,7 @@ def main():
         child = ap.parse_args(["start", *a.rest])          # bad arguments end here, not in a child started for ever
         while True:
             check_start(child)
-            code = subprocess.run([sys.executable, "-u", __file__, "start", *a.rest]).returncode
+            code = subprocess.run([sys.executable, "-u", "-B", __file__, "start", *a.rest]).returncode
             if code == 0:
                 print("keep: the holder was stopped on purpose", flush=True)
                 return
