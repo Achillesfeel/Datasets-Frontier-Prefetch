@@ -1110,3 +1110,36 @@ def test_a_packet_typed_in_another_case_is_this_jobs_own_receipt(tmp_path):
         assert (code, rows) == (0, [("quote_checked", "Max is 300"), ("needs_context", None)]), why
     finally:
         case.doCleanups()
+
+
+class WhichReceiptRouteCheckUsed(ReceiptsThatNameTheirInput):
+    """check says how it matched the answers. Receipts with digests (Bare Agents 2.8.13 and later) catch an answer
+    changed after its run. Receipts without them cannot, and the result and standard error must say so."""
+
+    def test_with_digests_a_same_length_edit_is_refused_and_the_result_says_digests(self):
+        row = self.row()
+        self.save(row)
+        result, code = q.check(self.args)
+        self.assertEqual(code, 0)
+        self.assertTrue(result["receipts"].startswith("digests"), result["receipts"])
+        answer = self.out / row["answer_name"]
+        answer.write_bytes(answer.read_bytes().replace(b"300", b"900"))           # same length, other words
+        result, code = q.check(self.args)
+        self.assertEqual((code, [r["status"] for r in result["results"]]), (1, ["invalid", "invalid"]))
+        self.assertIn("was changed", result["results"][0]["reason"])
+
+    def test_without_digests_the_same_edit_passes_and_check_says_it_went_by_name(self):
+        row = {k: v for k, v in self.row().items() if k in ("packet", "answer", "ok", "run_id", "answer_bytes")}   # as 2.8.12 wrote
+        self.save(row)
+        answer = Path(row["answer"])
+        answer.write_bytes(answer.read_bytes().replace(b"300", b"900"))
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            result, _ = q.check(self.args)
+        self.assertNotIn("was changed", json.dumps(result["results"]))             # the edit is not seen: the old gap, kept readable
+        self.assertTrue(result["receipts"].startswith("name only"), result["receipts"])
+        self.assertIn("matched by name only", said.getvalue())
+
+
+for name in [n for n in vars(ReceiptsThatNameTheirInput) if n.startswith("test_")]:
+    setattr(WhichReceiptRouteCheckUsed, name, None)  # only the two tests above run here

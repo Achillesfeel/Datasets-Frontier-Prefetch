@@ -591,7 +591,7 @@ def check(args):
                 raise ValueError(f"results.jsonl line {number} is not valid JSON ({exc})") from None
     rows = []
     # A launcher that records which input each receipt is about is judged by that, for every batch. One that does not
-    # (Bare Agents 2.8.7 and earlier) is judged as before, by the answer's name. Which one is settled first, so each
+    # (Bare Agents 2.8.12 and earlier) is judged as before, by the answer's name. Which one is settled first, so each
     # route looks through the receipts once and the other route's work is not done at all.
     identified = any(isinstance(launch, dict) and any(key in launch for key in NEW_RECEIPT) for launch in launches)
     receipts = Receipts(launches) if identified else None
@@ -625,7 +625,14 @@ def check(args):
                 result = {"status": "invalid", "reason": str(exc)}
             rows.append({"packet": task["packet"], **result})
     counts = {s: sum(r["status"] == s for r in rows) for s in STATUSES}
-    return {"counts": counts, "results": rows}, 1 if not rows or counts["invalid"] or counts["non_code_citation"] else 0
+    # Said in the result and on standard error, so a check that could not verify the answers' bytes never reads as one that did.
+    how = ("digests: each answer was matched to its run by the prompt and answer digests in its receipt" if identified else
+           "name only: these receipts record no prompt or answer digest, so an answer changed after its run is not "
+           "detected. Bare Agents 2.8.13 and later record them")
+    if not identified:
+        print(f"questions.py check: receipts matched by {how}", file=sys.stderr)
+    return ({"counts": counts, "receipts": how, "results": rows},
+            1 if not rows or counts["invalid"] or counts["non_code_citation"] else 0)
 
 
 def main(argv=None):

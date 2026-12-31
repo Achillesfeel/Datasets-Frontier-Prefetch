@@ -760,7 +760,7 @@ def accepted_answer(path, notes):
     if not all(is_this(n) for n in names(row)):
         raise ValueError(f"the last receipt for {name} names two answers (answer and answer_name disagree). {RETRY}")
     modern = any(k in row for k in NEW_ROW)
-    if modern or "run_id" in row:                     # Bare Agents 2.8.7 records run_id without the fields of NEW_ROW
+    if modern or "run_id" in row:                     # Bare Agents 2.8.7 to 2.8.12 record run_id without the fields of NEW_ROW
         run = row.get("run_id")
         if not isinstance(run, str) or not run:
             raise ValueError(f"the last receipt for {name} does not say which run wrote it (run_id). {RETRY}")
@@ -784,12 +784,12 @@ def accepted_answer(path, notes):
             raise ValueError(f"{answer_path} is not the answer its run wrote (sha256 and length differ): it was changed "
                              f"after the run. {RETRY}")
     else:
-        size = row.get("answer_bytes")                # Bare Agents 2.8.7 and earlier: a length at most, no digest
+        size = row.get("answer_bytes")                # Bare Agents 2.8.12 and earlier: a length at most, no digest
         if size is not None and (type(size) is not int or size != len(raw)):
             raise ValueError(f"{answer_path} is not the length its run recorded (answer_bytes): it was changed after "
                              f"the run. {RETRY}")
         notes.append(f"{answer_path}: its run's launcher recorded no answer digest (answer_sha256), so this file is "
-                     f"matched to that run by its name{' and length' if size is not None else ''} only.")
+                     f"matched to that run by its name{' and length' if size is not None else ''} only. Bare Agents 2.8.13 and later record the digest.")
     if contract.get("recovered") is True:
         stem = name[:-len(".answer.md")] if name.casefold().endswith(".answer.md") else name
         rf = contract.get("recovered_file")
