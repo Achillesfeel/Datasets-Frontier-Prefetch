@@ -6,6 +6,7 @@
 - `holder.py keep` starts its worker with `-B`, so a held lane no longer writes `__pycache__` into the skill folder.
 - The guides carry again what the 1.15.2 rewrite dropped: fetch first, then work, and why; run heavy text ranking on the GPU; opening a lane needs no approval; keep one lane per tree and open your own when another chat's holder is out of date; stop and check the login when every GitHub row fails; drop an answer whose quote does not match; stop after one wider packet; ask the user to install Bare Agents when it is missing.
 - The whole-file guide says that a hand-picked list cannot answer a coverage or caller question it leaves the tests out of, what deleting the `src/` copies gives up, and that editing `packet.md` breaks its manifest digest.
+- A test now pins the key lesson lines of the skill page and guides, so a rewrite that drops one fails.
 - The skill page says to give a one-shot run a folder that holds only packets, because the brief and the wider packet sit beside `PREFETCH.md`.
 
 ## 1.15.3

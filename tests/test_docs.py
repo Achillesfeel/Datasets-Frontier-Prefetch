@@ -44,3 +44,44 @@ def test_a_broken_link_is_found(tmp_path, monkeypatch):
     page.write_text("# One thing\n[ok](#one-thing) [gone](b.md) [bad](a.md#two)\n[t](c.md \"title\") [a](<d.md>)\n<img src=\"e.svg\">\n\n[r]: f.md\n",
                     encoding="utf-8")
     assert [b.split(": ")[1] for b in broken(page)] == ["b.md", "a.md#two", "c.md", "d.md", "e.svg", "f.md"]
+
+
+# Three rewrites dropped working instructions from these pages, and each time they were put back by hand. Each line here
+# is a lesson with a recorded reason (CHANGELOG.md, docs/HISTORY.md). To change one on purpose, change it here in the
+# same commit and say why in the changelog.
+LESSONS = {
+    "SKILL.md": [
+        "Fetch first, then work",
+        "a tool-using chat pays for its whole context again on every turn",
+        "Before the first edit, think through the steps you can already see coming",
+        "Use the index only when `held` is true and `live` is true",
+        "open a new lane directory of your own",
+        "stop and run `gh auth status`",
+        "Run heavy text ranking on the GPU",
+        "always ask when it deletes a file",
+        "Check each quote against the current file on disk",
+        "Before calling anything missing, say where you looked",
+        "A reader can only judge what the packet holds",
+    ],
+    "references/full-guide.md": [
+        "Write one script that does the whole read",
+        "Stop there.",
+        "Drop any answer whose quote does not match",
+        "Private means only you can read it",
+    ],
+    "references/live-directory.md": [
+        "Keep one lane per tree",
+        "Do not delete `LIVE.json` or `open.lock` to get past it",
+        "Only the chat that owns the lane runs `close`",
+    ],
+    "references/meaning-packets.md": ["Anything that cannot be tied to one attempt is `invalid`", "Stop after the second pass"],
+    "references/packets.md": ["They do not scan contents", "treat the packet as a head start, not as the whole truth"],
+    "references/job-packets.md": ["A hand-picked list answers only what is on it"],
+}
+
+
+def test_recorded_lessons_are_still_in_the_guides():
+    skill = ROOT / "skills/datasets-frontier-prefetch"
+    missing = [f"{name}: {line}" for name, lines in LESSONS.items()
+               for line in lines if line not in " ".join((skill / name).read_text(encoding="utf-8").split())]
+    assert missing == [], "a recorded lesson is gone from the guides: " + "; ".join(missing)
