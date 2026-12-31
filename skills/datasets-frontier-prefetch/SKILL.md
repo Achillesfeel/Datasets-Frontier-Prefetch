@@ -33,7 +33,7 @@ If a slice misses related work, fetch again with `--for job`. [What it finds and
 ## Choose
 
 - Read one or two known places directly.
-- Pack whole known files with [`job_packet.py`](references/job-packets.md).
+- Pack whole known files with [`job_packet.py`](references/job-packets.md). A reader can only judge what the packet holds: for "is this tested", "what covers this" or "who calls this", use `packet.py --for job`, or list the tests and the CI workflow too.
 - Pack only the places a brief names with [`packet.py`](references/packets.md), without `--for`.
 - Find unnamed code for several reports at once with `meaning_packet.py --code-first`. For one job, `packet.py --for` searches by itself.
 - Group code questions with `questions.py pack`, then run `questions.py check` on the answers. See [grouped questions](references/meaning-packets.md#grouped-questions).
